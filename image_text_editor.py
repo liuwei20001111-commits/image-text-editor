@@ -7,7 +7,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk, ImageGrab
 
 # Optional OCR engine (RapidOCR) for automatic Chinese/English text recognition
 try:
@@ -23,6 +23,52 @@ if sys.platform == "win32":
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+
+
+
+def draw_text_line_anchored(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    baseline_y: float,
+    text: str,
+    fill: str,
+    font: ImageFont.ImageFont,
+    align: str = "left",
+    letter_spacing: float = 0.0,
+):
+    """Draw a single line of text anchored on baseline_y with optional letter spacing."""
+    if not letter_spacing:
+        anchor_map = {"left": "ls", "center": "ms", "right": "rs"}
+        try:
+            draw.text((x, baseline_y), text, fill=fill, font=font, anchor=anchor_map.get(align, "ls"))
+        except Exception:
+            draw.text((x, baseline_y), text, fill=fill, font=font)
+        return
+
+    chars = list(text)
+    if not chars:
+        return
+    advs = []
+    for ch in chars:
+        try:
+            advs.append(float(font.getlength(ch)))
+        except Exception:
+            bb = font.getbbox(ch)
+            advs.append(float(bb[2] - bb[0]))
+    total_w = sum(advs) + letter_spacing * max(0, len(chars) - 1)
+
+    cur_x = x
+    if align == "center":
+        cur_x = x - total_w / 2.0
+    elif align == "right":
+        cur_x = x - total_w
+
+    for ch, adv in zip(chars, advs):
+        try:
+            draw.text((cur_x, baseline_y), ch, fill=fill, font=font, anchor="ls")
+        except Exception:
+            draw.text((cur_x, baseline_y), ch, fill=fill, font=font)
+        cur_x += adv + letter_spacing
 
 
 def copy_image_to_clipboard(img: Image.Image) -> bool:
@@ -503,7 +549,7 @@ def render_partial_diff_if_possible(
     new_text = layer.get("text", "")
     if not orig or orig == new_text or "\n" in orig or "\n" in new_text:
         return None
-    if layer.get("manual_override", False):
+    if layer.get("manual_override", False) or layer.get("moved", False):
         return None
 
     sm = difflib.SequenceMatcher(None, orig, new_text)
@@ -624,6 +670,7 @@ class ImageTextEditorApp:
         self.is_comparing: bool = False
         self.drag_start = None
         self.drag_rect_id = None
+        self.drag_move = None
 
         self._build_ui()
         self._render_composite()
@@ -660,6 +707,7 @@ class ImageTextEditorApp:
 
         ttk.Button(toolbar, text="适应窗口", command=self._fit_zoom).pack(side=tk.LEFT, padx=(6, 0))
 
+        ttk.Button(toolbar, text="批量导出全部...", command=self.export_all_images).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(toolbar, text="导出当前图片...", command=self.export_current_image).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(toolbar, text="📋 复制图片", command=self.copy_current_image).pack(side=tk.RIGHT)
 
@@ -688,6 +736,7 @@ class ImageTextEditorApp:
         self.canvas.bind("<ButtonPress-1>", self._on_canvas_down)
         self.canvas.bind("<B1-Motion>", self._on_canvas_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_up)
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
 
         panel = ttk.Frame(main_pane, padding=14, width=340)
         main_pane.add(panel, weight=1)
@@ -747,6 +796,15 @@ class ImageTextEditorApp:
                 command=lambda: self._apply_panel_changes(override=True),
             ).pack(side=tk.LEFT, padx=4)
 
+        ttk.Label(align_row, text="字间距:").pack(side=tk.LEFT, padx=(10, 0))
+        self.var_spacing = tk.DoubleVar(value=0.0)
+        spin_sp = ttk.Spinbox(
+            align_row, from_=-5.0, to=25.0, increment=0.5, textvariable=self.var_spacing, width=5,
+            command=lambda: self._apply_panel_changes(override=True),
+        )
+        spin_sp.pack(side=tk.LEFT, padx=(4, 0))
+        spin_sp.bind("<Return>", lambda e: self._apply_panel_changes(override=True))
+
         erase_row = ttk.Frame(panel)
         erase_row.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(erase_row, text="擦除模式:").pack(side=tk.LEFT)
@@ -779,6 +837,67 @@ class ImageTextEditorApp:
         )
 
         self.root.bind("<Control-c>", self._on_ctrl_c)
+        self.root.bind("<Control-v>", self._on_ctrl_v)
+
+
+    def _on_mousewheel(self, event):
+        doc = self._current_doc()
+        if not doc:
+            return
+        factor = 1.1 if event.delta > 0 else 0.9
+        doc["zoom"] = max(0.2, min(4.0, doc["zoom"] * factor))
+        self._render_composite()
+
+    def _on_ctrl_v(self, _event):
+        if self.root.focus_get() == self.txt_content:
+            return
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception:
+            clip = None
+        if isinstance(clip, Image.Image):
+            img = clip.convert("RGB")
+            self.docs.append({
+                "name": f"剪贴板图片_{len(self.docs) + 1}.png",
+                "path": "",
+                "src_img": img,
+                "composed_img": img.copy(),
+                "layers": [],
+                "selected_idx": -1,
+                "zoom": 1.0,
+            })
+            self.active_doc_idx = len(self.docs) - 1
+            self._sync_doc_list()
+            self._fit_zoom()
+            self._sync_panel()
+            self._render_composite()
+            self.status_var.set("已从剪贴板粘贴图片，正在自动识别文字...")
+            self.auto_recognize_all()
+        elif isinstance(clip, list) and clip:
+            added = 0
+            for p in clip:
+                if os.path.isfile(p):
+                    try:
+                        img = Image.open(p).convert("RGB")
+                        self.docs.append({
+                            "name": os.path.basename(p),
+                            "path": p,
+                            "src_img": img,
+                            "composed_img": img.copy(),
+                            "layers": [],
+                            "selected_idx": -1,
+                            "zoom": 1.0,
+                        })
+                        added += 1
+                    except Exception:
+                        pass
+            if added:
+                self.active_doc_idx = len(self.docs) - added
+                self._sync_doc_list()
+                self._fit_zoom()
+                self._sync_panel()
+                self._render_composite()
+                self.auto_recognize_all()
 
     def _on_ctrl_c(self, _event):
         if self.root.focus_get() == self.txt_content:
@@ -969,6 +1088,25 @@ class ImageTextEditorApp:
             self.canvas.config(cursor="tcross")
             self.status_var.set("吸管模式：点击图片任意位置提取该像素颜色。")
 
+
+    def export_all_images(self):
+        if not self.docs:
+            messagebox.showinfo("提示", "请先打开至少一张图片。")
+            return
+        folder = filedialog.askdirectory(title="选择批量导出文件夹")
+        if not folder:
+            return
+        count = 0
+        for doc in self.docs:
+            composed = self._compose_doc_image(doc)
+            doc["composed_img"] = composed
+            stem, _ext = os.path.splitext(doc["name"])
+            out_path = os.path.join(folder, f"{stem}_edited.png")
+            composed.save(out_path)
+            count += 1
+        self.status_var.set(f"已批量导出 {count} 张图片到：{folder}")
+        messagebox.showinfo("批量导出完成", f"已成功导出 {count} 张图片到：\n{folder}")
+
     def export_current_image(self):
         doc = self._current_doc()
         if not doc:
@@ -1042,6 +1180,12 @@ class ImageTextEditorApp:
             bx1, by1, bx2, by2 = doc["layers"][idx]["box"]
             if bx1 - 4 <= ix <= bx2 + 4 and by1 - 4 <= iy <= by2 + 4:
                 doc["selected_idx"] = idx
+                self.drag_move = {
+                    "idx": idx,
+                    "start_ix": ix,
+                    "start_iy": iy,
+                    "orig_box": tuple(doc["layers"][idx]["box"]),
+                }
                 self._sync_panel()
                 self._render_composite()
                 self.txt_content.focus_set()
@@ -1053,7 +1197,23 @@ class ImageTextEditorApp:
 
     def _on_canvas_move(self, event):
         doc = self._current_doc()
-        if not doc or not self.drag_start or not self.drag_rect_id:
+        if not doc:
+            return
+        if self.drag_move is not None:
+            ix, iy = self._canvas_to_img(event.x, event.y)
+            dx = ix - self.drag_move["start_ix"]
+            dy = iy - self.drag_move["start_iy"]
+            ox1, oy1, ox2, oy2 = self.drag_move["orig_box"]
+            bw, bh = ox2 - ox1, oy2 - oy1
+            nx1 = max(0, min(doc["src_img"].width - bw, ox1 + dx))
+            ny1 = max(0, min(doc["src_img"].height - bh, oy1 + dy))
+            l = doc["layers"][self.drag_move["idx"]]
+            l["box"] = (nx1, ny1, nx1 + bw, ny1 + bh)
+            l["dirty"] = True
+            l["moved"] = True
+            self._render_composite()
+            return
+        if not self.drag_start or not self.drag_rect_id:
             return
         z = doc["zoom"]
         x0 = self.drag_start[0] * z
@@ -1064,6 +1224,9 @@ class ImageTextEditorApp:
 
     def _on_canvas_up(self, event):
         doc = self._current_doc()
+        if self.drag_move is not None:
+            self.drag_move = None
+            return
         if not doc or not self.drag_start:
             return
         ix, iy = self._canvas_to_img(event.x, event.y)
@@ -1150,6 +1313,7 @@ class ImageTextEditorApp:
             self.var_font.set(l["font_name"])
             self.var_size.set(l["font_size"])
             self.var_align.set(l["align"])
+            self.var_spacing.set(l.get("letter_spacing", 0.0))
             self.var_erase.set(l["erase_mode"])
             self.var_pad.set(l["pad"])
         else:
@@ -1184,6 +1348,10 @@ class ImageTextEditorApp:
         except Exception:
             pass
         l["align"] = self.var_align.get()
+        try:
+            l["letter_spacing"] = max(-5.0, min(25.0, float(self.var_spacing.get())))
+        except Exception:
+            pass
         l["erase_mode"] = self.var_erase.get()
         try:
             l["pad"] = max(0, min(12, int(self.var_pad.get())))
@@ -1235,6 +1403,62 @@ class ImageTextEditorApp:
         self._sync_panel()
         self._render_composite()
 
+    def _compose_doc_image(self, doc: dict) -> Image.Image:
+        src = doc["src_img"]
+        img = src.copy()
+        for l in doc["layers"]:
+            if not l.get("dirty", False):
+                continue
+
+            partial_res = render_partial_diff_if_possible(img, src, l, self.fonts_map)
+            if partial_res is not None:
+                img = partial_res
+                continue
+
+            e_box = l.get("erase_box", l["box"])
+            img = erase_region_smart(img, src, e_box, l["pad"], l["erase_mode"], l["extracted_bg"])
+            text = l["text"].strip()
+            if text:
+                draw = ImageDraw.Draw(img)
+                fpath = self.fonts_map.get(l["font_name"], "")
+                try:
+                    font = ImageFont.truetype(fpath, l["font_size"]) if fpath else ImageFont.load_default()
+                except Exception:
+                    font = ImageFont.load_default()
+
+                x1, y1, x2, y2 = l["box"]
+                orig_ref = (l.get("orig_text") or text).strip()
+                if "\n" not in text and "\n" not in orig_ref:
+                    try:
+                        orig_bb = font.getbbox(orig_ref, anchor="ls")
+                        baseline_y = y1 - orig_bb[1]
+                        sp = l.get("letter_spacing", 0.0)
+                        if l["align"] == "center":
+                            draw_text_line_anchored(draw, (x1 + x2) / 2, baseline_y, text, l["color"], font, "center", sp)
+                        elif l["align"] == "right":
+                            draw_text_line_anchored(draw, x2, baseline_y, text, l["color"], font, "right", sp)
+                        else:
+                            tx = x1 - orig_bb[0]
+                            draw_text_line_anchored(draw, tx, baseline_y, text, l["color"], font, "left", sp)
+                    except Exception:
+                        bbox = draw.textbbox((0, 0), text, font=font)
+                        ty = y1 - bbox[1]
+                        tx = x1 - bbox[0]
+                        draw.text((tx, ty), text, fill=l["color"], font=font)
+                else:
+                    bbox = draw.multiline_textbbox((0, 0), text, font=font)
+                    orig_bb = draw.multiline_textbbox((0, 0), orig_ref, font=font)
+                    ty = y1 - orig_bb[1]
+                    tw = bbox[2] - bbox[0]
+                    if l["align"] == "center":
+                        tx = x1 + (x2 - x1 - tw) / 2 - bbox[0]
+                    elif l["align"] == "right":
+                        tx = x2 - tw - bbox[0]
+                    else:
+                        tx = x1 - bbox[0]
+                    draw.multiline_text((tx, ty), text, fill=l["color"], font=font, align=l["align"])
+        return img
+
     def _render_composite(self):
         doc = self._current_doc()
         self.canvas.delete("all")
@@ -1248,63 +1472,10 @@ class ImageTextEditorApp:
             )
             return
 
-        src = doc["src_img"]
         if self.is_comparing:
-            doc["composed_img"] = src.copy()
+            doc["composed_img"] = doc["src_img"].copy()
         else:
-            img = src.copy()
-            for l in doc["layers"]:
-                if not l.get("dirty", False):
-                    continue
-
-                # Try partial diff replacement first so unchanged words keep 100% original pixels
-                partial_res = render_partial_diff_if_possible(img, src, l, self.fonts_map)
-                if partial_res is not None:
-                    img = partial_res
-                    continue
-
-                e_box = l.get("erase_box", l["box"])
-                img = erase_region_smart(img, src, e_box, l["pad"], l["erase_mode"], l["extracted_bg"])
-                text = l["text"].strip()
-                if text:
-                    draw = ImageDraw.Draw(img)
-                    fpath = self.fonts_map.get(l["font_name"], "")
-                    try:
-                        font = ImageFont.truetype(fpath, l["font_size"]) if fpath else ImageFont.load_default()
-                    except Exception:
-                        font = ImageFont.load_default()
-
-                    x1, y1, x2, y2 = l["box"]
-                    orig_ref = (l.get("orig_text") or text).strip()
-                    if "\n" not in text and "\n" not in orig_ref:
-                        try:
-                            orig_bb = font.getbbox(orig_ref, anchor="ls")
-                            baseline_y = y1 - orig_bb[1]
-                            if l["align"] == "center":
-                                draw.text(((x1 + x2) / 2, baseline_y), text, fill=l["color"], font=font, anchor="ms")
-                            elif l["align"] == "right":
-                                draw.text((x2, baseline_y), text, fill=l["color"], font=font, anchor="rs")
-                            else:
-                                tx = x1 - orig_bb[0]
-                                draw.text((tx, baseline_y), text, fill=l["color"], font=font, anchor="ls")
-                        except Exception:
-                            bbox = draw.textbbox((0, 0), text, font=font)
-                            ty = y1 - bbox[1]
-                            tx = x1 - bbox[0]
-                            draw.text((tx, ty), text, fill=l["color"], font=font)
-                    else:
-                        bbox = draw.multiline_textbbox((0, 0), text, font=font)
-                        orig_bb = draw.multiline_textbbox((0, 0), orig_ref, font=font)
-                        ty = y1 - orig_bb[1]
-                        tw = bbox[2] - bbox[0]
-                        if l["align"] == "center":
-                            tx = x1 + (x2 - x1 - tw) / 2 - bbox[0]
-                        elif l["align"] == "right":
-                            tx = x2 - tw - bbox[0]
-                        else:
-                            tx = x1 - bbox[0]
-                        draw.multiline_text((tx, ty), text, fill=l["color"], font=font, align=l["align"])
-            doc["composed_img"] = img
+            doc["composed_img"] = self._compose_doc_image(doc)
 
         z = doc["zoom"]
         disp_w = max(1, int(doc["composed_img"].width * z))
