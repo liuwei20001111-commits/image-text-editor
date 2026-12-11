@@ -1,10 +1,19 @@
 import os
 import sys
 import ctypes
+import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+# Optional OCR engine (RapidOCR) for automatic Chinese/English text recognition
+try:
+    from rapidocr_onnxruntime import RapidOCR
+    HAS_OCR = True
+except Exception:
+    RapidOCR = None
+    HAS_OCR = False
 
 # Enable HiDPI awareness on Windows
 if sys.platform == "win32":
@@ -78,7 +87,6 @@ def analyze_text_region(src_img: Image.Image, box: tuple[int, int, int, int]) ->
     arr = np.asarray(crop, dtype=np.float32)
     h, w, _ = arr.shape
 
-    # 1. Perimeter pixels for background
     border_mask = np.zeros((h, w), dtype=bool)
     border_mask[:2, :] = True
     border_mask[-2:, :] = True
@@ -87,12 +95,10 @@ def analyze_text_region(src_img: Image.Image, box: tuple[int, int, int, int]) ->
     bg_pixels = arr[border_mask]
     est_bg = np.median(bg_pixels, axis=0)
 
-    # 2. Perceptual weighted RGB distance from background
     diff = arr - est_bg
     dist = np.sqrt(2.0 * diff[:, :, 0] ** 2 + 4.0 * diff[:, :, 1] ** 2 + 3.0 * diff[:, :, 2] ** 2)
     max_dist = float(np.max(dist))
 
-    # 3. Otsu adaptive threshold
     threshold = max(28.0, max_dist * 0.35)
     if max_dist > 20.0:
         bins = 64
@@ -145,6 +151,60 @@ def analyze_text_region(src_img: Image.Image, box: tuple[int, int, int, int]) ->
     }
 
 
+def detect_text_boxes_fallback(src_img: Image.Image) -> list[tuple[int, int, int, int]]:
+    """Fast edge-contrast connected-component detector when OCR is unavailable."""
+    w, h = src_img.size
+    scale = max(1, max(w, h) // 600)
+    sw, sh = max(16, w // scale), max(16, h // scale)
+    gray = np.asarray(src_img.resize((sw, sh), Image.Resampling.BILINEAR).convert("L"), dtype=np.int16)
+
+    edge = np.zeros((sh, sw), dtype=np.uint8)
+    edge[:, :-1] |= (np.abs(gray[:, 1:] - gray[:, :-1]) > 24).astype(np.uint8)
+    edge[:-1, :] |= (np.abs(gray[1:, :] - gray[:-1, :]) > 24).astype(np.uint8)
+
+    dil_x = max(4, 12 // scale)
+    dil_y = max(1, 2 // scale)
+    dilated = np.zeros_like(edge)
+    for dy in range(-dil_y, dil_y + 1):
+        for dx in range(-dil_x, dil_x + 1):
+            y_src = slice(max(0, -dy), sh - max(0, dy))
+            y_dst = slice(max(0, dy), sh - max(0, -dy))
+            x_src = slice(max(0, -dx), sw - max(0, dx))
+            x_dst = slice(max(0, dx), sw - max(0, -dx))
+            dilated[y_dst, x_dst] |= edge[y_src, x_src]
+
+    visited = np.zeros_like(dilated, dtype=bool)
+    boxes = []
+    for y in range(sh):
+        for x in range(sw):
+            if not dilated[y, x] or visited[y, x]:
+                continue
+            stack = [(y, x)]
+            visited[y, x] = True
+            min_x = max_x = x
+            min_y = max_y = y
+            cnt = 0
+            while stack:
+                cy, cx = stack.pop()
+                cnt += 1
+                min_x, max_x = min(min_x, cx), max(max_x, cx)
+                min_y, max_y = min(min_y, cy), max(max_y, cy)
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < sh and 0 <= nx < sw and dilated[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+            bw = (max_x - min_x + 1) * scale
+            bh = (max_y - min_y + 1) * scale
+            if bw > 28 and 12 < bh < h * 0.28 and (bw / max(1, bh)) > 1.2 and cnt > 25:
+                boxes.append((
+                    max(0, min_x * scale - 4),
+                    max(0, min_y * scale - 4),
+                    min(w, (max_x + 1) * scale + 4),
+                    min(h, (max_y + 1) * scale + 4),
+                ))
+    return boxes[:30]
+
+
 def erase_region_smart(
     base_img: Image.Image,
     src_img: Image.Image,
@@ -173,7 +233,6 @@ def erase_region_smart(
         draw.rectangle([x1, y1, x2, y2], fill=hex_to_rgb(bg_hex))
         return out
 
-    # Smart bilinear edge interpolation from 1px outside box
     src_arr = np.asarray(src_img.convert("RGB"), dtype=np.float32)
     sx1 = max(0, x1 - 1)
     sy1 = max(0, y1 - 1)
@@ -206,7 +265,6 @@ def create_sample_image() -> Image.Image:
     img = Image.new("RGB", (w, h), "#0f172a")
     draw = ImageDraw.Draw(img)
 
-    # Subtle vertical gradient
     for y in range(h):
         t = y / h
         r = int(15 + t * 15)
@@ -241,17 +299,19 @@ class ImageTextEditorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("原色图文字编辑器 (Windows 桌面版)")
-        self.root.geometry("1180x760")
+        self.root.geometry("1200x780")
         self.root.minsize(920, 620)
 
         self.fonts_map = find_windows_fonts()
         self.src_img: Image.Image = create_sample_image()
         self.composed_img: Image.Image = self.src_img.copy()
         self.tk_img = None
+        self.ocr_engine = None
+        self.is_scanning = False
 
         self.layers: list[dict] = []
         self.selected_idx: int = -1
-        self.mode: str = "draw"  # draw | eyedropper
+        self.mode: str = "draw"
         self.is_comparing: bool = False
         self.zoom: float = 1.0
 
@@ -262,19 +322,25 @@ class ImageTextEditorApp:
         self._fit_zoom()
         self._render_composite()
 
+    def _get_ocr(self):
+        if not HAS_OCR:
+            return None
+        if self.ocr_engine is None:
+            self.ocr_engine = RapidOCR()
+        return self.ocr_engine
+
     def _build_ui(self):
-        # Top toolbar
         toolbar = ttk.Frame(self.root, padding=(10, 8))
         toolbar.pack(side=tk.TOP, fill=tk.X)
 
         ttk.Button(toolbar, text="打开图片...", command=self.open_image).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(toolbar, text="示例图", command=self.reset_sample).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(toolbar, text="示例图", command=self.reset_sample).pack(side=tk.LEFT, padx=(0, 10))
 
-        self.btn_mode_draw = ttk.Button(toolbar, text="框选文字编辑", command=lambda: self.set_mode("draw"))
-        self.btn_mode_draw.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_auto_ocr = ttk.Button(toolbar, text="✨ 一键识别全部文字", command=self.auto_recognize_all)
+        self.btn_auto_ocr.pack(side=tk.LEFT, padx=(0, 10))
 
-        self.btn_mode_pick = ttk.Button(toolbar, text="吸管取色", command=lambda: self.set_mode("eyedropper"))
-        self.btn_mode_pick.pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(toolbar, text="手动框选编辑", command=lambda: self.set_mode("draw")).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(toolbar, text="吸管取色", command=lambda: self.set_mode("eyedropper")).pack(side=tk.LEFT, padx=(0, 10))
 
         self.btn_compare = ttk.Button(toolbar, text="按住对比原图")
         self.btn_compare.pack(side=tk.LEFT, padx=(0, 6))
@@ -284,11 +350,9 @@ class ImageTextEditorApp:
         ttk.Button(toolbar, text="适应窗口", command=self._fit_zoom).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(toolbar, text="导出图片...", command=self.export_image).pack(side=tk.RIGHT)
 
-        # Main split
         main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_pane.pack(fill=tk.BOTH, expand=True)
 
-        # Left Canvas area
         canvas_frame = ttk.Frame(main_pane)
         main_pane.add(canvas_frame, weight=3)
 
@@ -305,13 +369,11 @@ class ImageTextEditorApp:
         self.canvas.bind("<B1-Motion>", self._on_canvas_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_up)
 
-        # Right Inspector Panel
-        panel = ttk.Frame(main_pane, padding=14, width=330)
+        panel = ttk.Frame(main_pane, padding=14, width=340)
         main_pane.add(panel, weight=1)
 
         ttk.Label(panel, text="文字与原色编辑", font=("Microsoft YaHei", 11, "bold")).pack(anchor=tk.W, pady=(0, 8))
 
-        # Color row
         color_frame = ttk.LabelFrame(panel, text="字体颜色 (自动匹配原图)", padding=10)
         color_frame.pack(fill=tk.X, pady=(0, 10))
 
@@ -327,13 +389,11 @@ class ImageTextEditorApp:
         self.lbl_bg_info = ttk.Label(color_frame, text="识别背景色: -", font=("Microsoft YaHei", 8))
         self.lbl_bg_info.pack(anchor=tk.W, pady=(6, 0))
 
-        # Text input
-        ttk.Label(panel, text="替换文字内容:").pack(anchor=tk.W)
+        ttk.Label(panel, text="文字内容 (点击图片上的框即可直接修改):").pack(anchor=tk.W)
         self.txt_content = tk.Text(panel, height=3, font=("Microsoft YaHei", 10))
         self.txt_content.pack(fill=tk.X, pady=(4, 10))
         self.txt_content.bind("<KeyRelease>", self._on_text_change)
 
-        # Font & Size
         font_row = ttk.Frame(panel)
         font_row.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(font_row, text="字体:").pack(side=tk.LEFT)
@@ -354,7 +414,6 @@ class ImageTextEditorApp:
         spin_size.pack(side=tk.LEFT, padx=(4, 0))
         spin_size.bind("<Return>", lambda e: self._apply_panel_changes())
 
-        # Alignment & Erase Mode
         align_row = ttk.Frame(panel)
         align_row.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(align_row, text="对齐:").pack(side=tk.LEFT)
@@ -384,25 +443,103 @@ class ImageTextEditorApp:
             side=tk.LEFT, padx=4
         )
 
-        # Layer list
-        ttk.Label(panel, text="文字图层列表:", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(6, 4))
-        self.listbox = tk.Listbox(panel, height=7)
+        ttk.Label(panel, text="已识别文字框列表:", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(6, 4))
+        self.listbox = tk.Listbox(panel, height=8)
         self.listbox.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
         self.listbox.bind("<<ListboxSelect>>", self._on_list_select)
 
-        ttk.Button(panel, text="删除选中图层", command=self.delete_selected).pack(fill=tk.X)
+        ttk.Button(panel, text="删除选中文字框", command=self.delete_selected).pack(fill=tk.X)
 
-        # Status bar
-        self.status_var = tk.StringVar(value="提示：直接在左侧图片上框选任意文字，即可自动提取原图字体颜色并替换。")
+        self.status_var = tk.StringVar(value="提示：点击「一键识别全部文字」自动将图中文字转为可编辑文字框，或直接鼠标框选。")
         ttk.Label(self.root, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W, padding=(8, 4)).pack(
             side=tk.BOTTOM, fill=tk.X
         )
+
+    def auto_recognize_all(self):
+        if self.is_scanning:
+            return
+        self.is_scanning = True
+        self.btn_auto_ocr.config(state=tk.DISABLED)
+        self.status_var.set("正在自动识别图片中的文字区域并提取原图字体颜色，请稍候...")
+
+        def worker():
+            new_layers = []
+            used_ocr = False
+            try:
+                ocr = self._get_ocr()
+                if ocr is not None:
+                    used_ocr = True
+                    arr = np.asarray(self.src_img.convert("RGB"))
+                    result, _ = ocr(arr)
+                    if result:
+                        for item in result:
+                            pts, text, _score = item[0], item[1], item[2]
+                            xs = [p[0] for p in pts]
+                            ys = [p[1] for p in pts]
+                            box = (
+                                max(0, int(min(xs)) - 3),
+                                max(0, int(min(ys)) - 3),
+                                min(self.src_img.width, int(max(xs)) + 3),
+                                min(self.src_img.height, int(max(ys)) + 3),
+                            )
+                            info = analyze_text_region(self.src_img, box)
+                            new_layers.append({
+                                "box": box,
+                                "text": str(text),
+                                "orig_text": str(text),
+                                "color": info["fg_hex"],
+                                "extracted_color": info["fg_hex"],
+                                "extracted_bg": info["bg_hex"],
+                                "font_name": self.var_font.get(),
+                                "font_size": info["font_size"],
+                                "align": "left",
+                                "erase_mode": "smart",
+                                "pad": 2,
+                                "dirty": False,
+                            })
+                else:
+                    boxes = detect_text_boxes_fallback(self.src_img)
+                    for box in boxes:
+                        info = analyze_text_region(self.src_img, box)
+                        new_layers.append({
+                            "box": box,
+                            "text": "请在此修改文字",
+                            "orig_text": "",
+                            "color": info["fg_hex"],
+                            "extracted_color": info["fg_hex"],
+                            "extracted_bg": info["bg_hex"],
+                            "font_name": self.var_font.get(),
+                            "font_size": info["font_size"],
+                            "align": "center",
+                            "erase_mode": "smart",
+                            "pad": 2,
+                            "dirty": False,
+                        })
+            except Exception as exc:
+                self.root.after(0, lambda: messagebox.showerror("识别出错", str(exc)))
+
+            def finish():
+                self.is_scanning = False
+                self.btn_auto_ocr.config(state=tk.NORMAL)
+                if new_layers:
+                    self.layers = new_layers
+                    self.selected_idx = 0
+                    self._sync_panel()
+                    self._render_composite()
+                    mode_tip = "OCR 文字内容与原色" if used_ocr else "文字区域与原色"
+                    self.status_var.set(f"已自动生成 {len(new_layers)} 个可编辑文字框（已提取{mode_tip}），点击任意框即可修改！")
+                else:
+                    self.status_var.set("未检测到明显文字，请使用鼠标在文字上手动框选。")
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def set_mode(self, mode: str):
         self.mode = mode
         if mode == "draw":
             self.canvas.config(cursor="crosshair")
-            self.status_var.set("框选模式：按住鼠标左键框选图片中的文字区域。")
+            self.status_var.set("手动框选模式：按住鼠标左键框选图片中的文字区域。")
         else:
             self.canvas.config(cursor="tcross")
             self.status_var.set("吸管模式：点击图片任意位置提取该像素颜色。")
@@ -421,7 +558,8 @@ class ImageTextEditorApp:
             self._fit_zoom()
             self._sync_panel()
             self._render_composite()
-            self.status_var.set(f"已打开：{os.path.basename(path)} ({self.src_img.width}×{self.src_img.height})")
+            self.status_var.set(f"已打开：{os.path.basename(path)}，正在自动识别文字...")
+            self.auto_recognize_all()
         except Exception as exc:
             messagebox.showerror("打开失败", f"无法读取图片：{exc}")
 
@@ -432,7 +570,7 @@ class ImageTextEditorApp:
         self._fit_zoom()
         self._sync_panel()
         self._render_composite()
-        self.status_var.set("已恢复内置示例图")
+        self.status_var.set("已恢复内置示例图，可点击「一键识别全部文字」")
 
     def export_image(self):
         path = filedialog.asksaveasfilename(
@@ -475,19 +613,20 @@ class ImageTextEditorApp:
             hex_c = rgb_to_hex(r, g, b)
             if 0 <= self.selected_idx < len(self.layers):
                 self.layers[self.selected_idx]["color"] = hex_c
+                self.layers[self.selected_idx]["dirty"] = True
                 self._sync_panel()
                 self._render_composite()
             self.set_mode("draw")
             self.status_var.set(f"吸管取色成功：{hex_c.upper()}")
             return
 
-        # Check if clicked an existing layer
         for idx in range(len(self.layers) - 1, -1, -1):
             bx1, by1, bx2, by2 = self.layers[idx]["box"]
             if bx1 <= ix <= bx2 and by1 <= iy <= by2:
                 self.selected_idx = idx
                 self._sync_panel()
                 self._render_composite()
+                self.txt_content.focus_set()
                 return
 
         self.drag_start = (ix, iy)
@@ -518,9 +657,21 @@ class ImageTextEditorApp:
             return
 
         info = analyze_text_region(self.src_img, (x1, y1, x2, y2))
+        recognized_text = "修改后的文字"
+        try:
+            ocr = self._get_ocr()
+            if ocr is not None:
+                crop_arr = np.asarray(self.src_img.crop((x1, y1, x2, y2)).convert("RGB"))
+                res, _ = ocr(crop_arr)
+                if res:
+                    recognized_text = " ".join(item[1] for item in res)
+        except Exception:
+            pass
+
         layer = {
             "box": (x1, y1, x2, y2),
-            "text": "修改后的文字",
+            "text": recognized_text,
+            "orig_text": recognized_text,
             "color": info["fg_hex"],
             "extracted_color": info["fg_hex"],
             "extracted_bg": info["bg_hex"],
@@ -529,13 +680,14 @@ class ImageTextEditorApp:
             "align": "center",
             "erase_mode": "smart",
             "pad": 2,
+            "dirty": True,
         }
         self.layers.append(layer)
         self.selected_idx = len(self.layers) - 1
         self._sync_panel()
         self._render_composite()
         self.txt_content.focus_set()
-        self.status_var.set(f"已自动提取原图字体颜色：{info['fg_hex'].upper()}")
+        self.status_var.set(f"已提取原图字体颜色：{info['fg_hex'].upper()}")
 
     def _start_compare(self, _event):
         self.is_comparing = True
@@ -547,8 +699,8 @@ class ImageTextEditorApp:
 
     def _sync_panel(self):
         self.listbox.delete(0, tk.END)
-        for i, l in enumerate(self.layers):
-            self.listbox.insert(tk.END, f"[{l['color'].upper()}] {l['text'][:18]}")
+        for l in self.layers:
+            self.listbox.insert(tk.END, f"[{l['color'].upper()}] {l['text'][:20]}")
         if 0 <= self.selected_idx < len(self.layers):
             self.listbox.selection_set(self.selected_idx)
             l = self.layers[self.selected_idx]
@@ -571,7 +723,9 @@ class ImageTextEditorApp:
     def _on_text_change(self, _event):
         if not (0 <= self.selected_idx < len(self.layers)):
             return
-        self.layers[self.selected_idx]["text"] = self.txt_content.get("1.0", "end-1c")
+        l = self.layers[self.selected_idx]
+        l["text"] = self.txt_content.get("1.0", "end-1c")
+        l["dirty"] = True
         self._render_composite()
 
     def _apply_panel_changes(self):
@@ -589,6 +743,7 @@ class ImageTextEditorApp:
             l["pad"] = max(0, min(12, int(self.var_pad.get())))
         except Exception:
             pass
+        l["dirty"] = True
         self._render_composite()
 
     def choose_color(self):
@@ -598,6 +753,7 @@ class ImageTextEditorApp:
         res = colorchooser.askcolor(color=curr, title="选择字体颜色")
         if res and res[1]:
             self.layers[self.selected_idx]["color"] = res[1]
+            self.layers[self.selected_idx]["dirty"] = True
             self._sync_panel()
             self._render_composite()
 
@@ -632,6 +788,9 @@ class ImageTextEditorApp:
         else:
             img = self.src_img.copy()
             for l in self.layers:
+                # Only erase & re-draw once the user modifies this box (or manually drew it)
+                if not l.get("dirty", True):
+                    continue
                 img = erase_region_smart(img, self.src_img, l["box"], l["pad"], l["erase_mode"], l["extracted_bg"])
                 text = l["text"].strip()
                 if text:
@@ -674,9 +833,9 @@ class ImageTextEditorApp:
                     y1,
                     x2,
                     y2,
-                    outline="#2563eb" if is_sel else "#94a3b8",
+                    outline="#2563eb" if is_sel else "#38bdf8",
                     width=2 if is_sel else 1,
-                    dash=() if is_sel else (3, 3),
+                    dash=() if is_sel else (4, 3),
                 )
 
 
