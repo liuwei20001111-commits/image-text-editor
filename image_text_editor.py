@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import ctypes
@@ -21,6 +22,64 @@ if sys.platform == "win32":
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+
+
+def copy_image_to_clipboard(img: Image.Image) -> bool:
+    """Copy a PIL Image to the Windows clipboard as CF_DIB using pure ctypes."""
+    if sys.platform != "win32":
+        return False
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="BMP")
+    dib_data = buf.getvalue()[14:]  # Strip 14-byte BMP file header to get DIB
+
+    CF_DIB = 8
+    GHND = 0x0042
+
+    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
+
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = ctypes.c_bool
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_bool
+
+    h_mem = kernel32.GlobalAlloc(GHND, len(dib_data))
+    if not h_mem:
+        return False
+
+    ptr = kernel32.GlobalLock(h_mem)
+    if not ptr:
+        kernel32.GlobalFree(h_mem)
+        return False
+    ctypes.memmove(ptr, dib_data, len(dib_data))
+    kernel32.GlobalUnlock(h_mem)
+
+    if not user32.OpenClipboard(None):
+        kernel32.GlobalFree(h_mem)
+        return False
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_DIB, h_mem):
+            kernel32.GlobalFree(h_mem)
+            return False
+        # Clipboard now owns h_mem
+        return True
+    finally:
+        user32.CloseClipboard()
 
 
 def rgb_to_hex(r: int, g: int, b: int) -> str:
@@ -69,13 +128,55 @@ def find_windows_fonts() -> dict[str, str]:
     return found
 
 
-def analyze_text_region(src_img: Image.Image, box: tuple[int, int, int, int]) -> dict:
+def solve_font_size_for_height(font_path: str, target_ink_h: int, sample_text: str) -> int:
+    """
+    Binary-search Pillow truetype font_size so the rendered ink height
+    matches the measured pixel height of the original text in the image.
+    """
+    if not font_path or target_ink_h <= 4:
+        return max(12, target_ink_h)
+
+    probe = sample_text.strip() or "测试Ag"
+    probe = probe.splitlines()[0][:12]
+
+    low, high = 6, 300
+    best_size = max(12, int(round(target_ink_h * 1.15)))
+    best_diff = 10**9
+
+    while low <= high:
+        mid = (low + high) // 2
+        try:
+            f = ImageFont.truetype(font_path, mid)
+            bbox = f.getbbox(probe)
+            ink_h = bbox[3] - bbox[1]
+        except Exception:
+            break
+        diff = abs(ink_h - target_ink_h)
+        if diff < best_diff:
+            best_diff = diff
+            best_size = mid
+        if ink_h < target_ink_h:
+            low = mid + 1
+        elif ink_h > target_ink_h:
+            high = mid - 1
+        else:
+            return mid
+    return best_size
+
+
+def analyze_text_region(
+    src_img: Image.Image,
+    box: tuple[int, int, int, int],
+    font_path: str = "",
+    sample_text: str = "",
+) -> dict:
     """
     Analyze a bounding box (x1, y1, x2, y2) on src_img:
     1. Estimate background color from 2px perimeter.
     2. Separate foreground text pixels via perceptual distance + Otsu threshold.
-    3. Extract exact original font color from the median of top 50% core pixels.
-    4. Estimate font size from tight foreground bounding height.
+    3. Extract exact original font color from the top 25% highest-contrast core pixels
+       (prevents anti-aliasing edge pixels from shifting the true ink color).
+    4. Calibrate font_size against Pillow's actual rendered ink height.
     """
     w_img, h_img = src_img.size
     x1 = max(0, min(w_img - 1, int(box[0])))
@@ -128,18 +229,23 @@ def analyze_text_region(src_img: Image.Image, box: tuple[int, int, int, int]) ->
     fg_mask = dist >= threshold
     fg_count = int(np.sum(fg_mask))
 
-    est_size = max(14, int(h * 0.65))
+    tight_box = (x1, y1, x2, y2)
+    est_size = max(14, int(round(h * 0.9)))
     if fg_count >= 4:
         fg_rgb = arr[fg_mask]
         fg_dist = dist[fg_mask]
         order = np.argsort(-fg_dist)
-        core_n = max(4, int(np.ceil(fg_count * 0.5)))
+        # Top 25% highest-contrast core pixels avoids anti-aliasing tinting
+        core_n = max(4, int(np.ceil(fg_count * 0.25)))
         core_rgb = fg_rgb[order[:core_n]]
         est_fg = np.median(core_rgb, axis=0)
 
-        ys = np.where(fg_mask)[0]
-        tight_h = max(10, int(np.max(ys) - np.min(ys) + 1))
-        est_size = max(12, min(220, int(round(tight_h * 0.88))))
+        ys, xs = np.where(fg_mask)
+        min_fy, max_fy = int(np.min(ys)), int(np.max(ys))
+        min_fx, max_fx = int(np.min(xs)), int(np.max(xs))
+        tight_h = max(8, max_fy - min_fy + 1)
+        tight_box = (x1 + min_fx, y1 + min_fy, x1 + max_fx + 1, y1 + max_fy + 1)
+        est_size = solve_font_size_for_height(font_path, tight_h, sample_text)
     else:
         max_idx = np.unravel_index(np.argmax(dist), dist.shape)
         est_fg = arr[max_idx]
@@ -148,6 +254,7 @@ def analyze_text_region(src_img: Image.Image, box: tuple[int, int, int, int]) ->
         "fg_hex": rgb_to_hex(est_fg[0], est_fg[1], est_fg[2]),
         "bg_hex": rgb_to_hex(est_bg[0], est_bg[1], est_bg[2]),
         "font_size": est_size,
+        "tight_box": tight_box,
     }
 
 
@@ -259,67 +366,27 @@ def erase_region_smart(
     return out
 
 
-def create_sample_image() -> Image.Image:
-    """Create a built-in colorful sample poster so users can test immediately."""
-    w, h = 880, 540
-    img = Image.new("RGB", (w, h), "#0f172a")
-    draw = ImageDraw.Draw(img)
-
-    for y in range(h):
-        t = y / h
-        r = int(15 + t * 15)
-        g = int(23 + t * 18)
-        b = int(42 + t * 17)
-        draw.line([(0, y), (w, y)], fill=(r, g, b))
-
-    fonts = find_windows_fonts()
-    font_path = next(iter(fonts.values()))
-
-    def load_f(sz):
-        if font_path:
-            try:
-                return ImageFont.truetype(font_path, sz)
-            except Exception:
-                pass
-        return ImageFont.load_default()
-
-    draw.text((60, 75), "2026 夏季新品发布会", fill="#fbbf24", font=load_f(42))
-    draw.text((60, 140), "智能提取原图字体颜色 · Windows 桌面版", fill="#38bdf8", font=load_f(24))
-
-    draw.rounded_rectangle([60, 210, 820, 470], radius=18, fill="#fef3c7")
-    draw.text((95, 245), "限时早鸟优惠：立减 ¥300", fill="#065f46", font=load_f(32))
-    draw.text((95, 308), "活动时间：2026年6月18日 - 6月30日", fill="#334155", font=load_f(22))
-
-    draw.rounded_rectangle([95, 370, 315, 426], radius=12, fill="#e11d48")
-    draw.text((135, 384), "立即预约体验", fill="#ffffff", font=load_f(22))
-    return img
-
-
 class ImageTextEditorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("原色图文字编辑器 (Windows 桌面版)")
-        self.root.geometry("1200x780")
-        self.root.minsize(920, 620)
+        self.root.geometry("1240x800")
+        self.root.minsize(960, 640)
 
         self.fonts_map = find_windows_fonts()
-        self.src_img: Image.Image = create_sample_image()
-        self.composed_img: Image.Image = self.src_img.copy()
+        self.docs: list[dict] = []  # Multi-image documents
+        self.active_doc_idx: int = -1
+
         self.tk_img = None
         self.ocr_engine = None
         self.is_scanning = False
 
-        self.layers: list[dict] = []
-        self.selected_idx: int = -1
         self.mode: str = "draw"
         self.is_comparing: bool = False
-        self.zoom: float = 1.0
-
         self.drag_start = None
         self.drag_rect_id = None
 
         self._build_ui()
-        self._fit_zoom()
         self._render_composite()
 
     def _get_ocr(self):
@@ -329,12 +396,17 @@ class ImageTextEditorApp:
             self.ocr_engine = RapidOCR()
         return self.ocr_engine
 
+    def _current_doc(self) -> dict | None:
+        if 0 <= self.active_doc_idx < len(self.docs):
+            return self.docs[self.active_doc_idx]
+        return None
+
     def _build_ui(self):
         toolbar = ttk.Frame(self.root, padding=(10, 8))
         toolbar.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Button(toolbar, text="打开图片...", command=self.open_image).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(toolbar, text="示例图", command=self.reset_sample).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(toolbar, text="打开图片(可多选)...", command=self.open_images).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(toolbar, text="关闭当前图", command=self.close_current_image).pack(side=tk.LEFT, padx=(0, 10))
 
         self.btn_auto_ocr = ttk.Button(toolbar, text="✨ 一键识别全部文字", command=self.auto_recognize_all)
         self.btn_auto_ocr.pack(side=tk.LEFT, padx=(0, 10))
@@ -348,11 +420,22 @@ class ImageTextEditorApp:
         self.btn_compare.bind("<ButtonRelease-1>", self._end_compare)
 
         ttk.Button(toolbar, text="适应窗口", command=self._fit_zoom).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(toolbar, text="导出图片...", command=self.export_image).pack(side=tk.RIGHT)
+
+        ttk.Button(toolbar, text="导出当前图片...", command=self.export_current_image).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(toolbar, text="📋 复制图片", command=self.copy_current_image).pack(side=tk.RIGHT)
 
         main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_pane.pack(fill=tk.BOTH, expand=True)
 
+        # Left Image Queue Panel (Multi-image switcher)
+        doc_panel = ttk.Frame(main_pane, padding=(8, 10), width=190)
+        main_pane.add(doc_panel, weight=0)
+        ttk.Label(doc_panel, text="已打开图片列表", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(0, 6))
+        self.doc_listbox = tk.Listbox(doc_panel, width=22, exportselection=False)
+        self.doc_listbox.pack(fill=tk.BOTH, expand=True)
+        self.doc_listbox.bind("<<ListboxSelect>>", self._on_doc_select)
+
+        # Center Canvas area
         canvas_frame = ttk.Frame(main_pane)
         main_pane.add(canvas_frame, weight=3)
 
@@ -369,6 +452,7 @@ class ImageTextEditorApp:
         self.canvas.bind("<B1-Motion>", self._on_canvas_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_up)
 
+        # Right Inspector Panel
         panel = ttk.Frame(main_pane, padding=14, width=340)
         main_pane.add(panel, weight=1)
 
@@ -381,7 +465,7 @@ class ImageTextEditorApp:
         row_c.pack(fill=tk.X)
         self.color_swatch = tk.Label(row_c, text="  ", bg="#000000", width=4, relief=tk.SOLID, borderwidth=1)
         self.color_swatch.pack(side=tk.LEFT, padx=(0, 8))
-        self.var_hex = tk.StringVar(value="#000000")
+        self.var_hex = tk.StringVar(value="-")
         ttk.Label(row_c, textvariable=self.var_hex, font=("Consolas", 10)).pack(side=tk.LEFT)
         ttk.Button(row_c, text="选色", command=self.choose_color, width=6).pack(side=tk.RIGHT)
         ttk.Button(row_c, text="恢复原色", command=self.reset_extracted_color, width=8).pack(side=tk.RIGHT, padx=(0, 4))
@@ -409,7 +493,7 @@ class ImageTextEditorApp:
         cmb_font.bind("<<ComboboxSelected>>", lambda e: self._apply_panel_changes())
 
         ttk.Label(font_row, text="字号:").pack(side=tk.LEFT)
-        self.var_size = tk.IntVar(value=28)
+        self.var_size = tk.IntVar(value=24)
         spin_size = ttk.Spinbox(font_row, from_=8, to=260, textvariable=self.var_size, width=5, command=self._apply_panel_changes)
         spin_size.pack(side=tk.LEFT, padx=(4, 0))
         spin_size.bind("<Return>", lambda e: self._apply_panel_changes())
@@ -417,7 +501,7 @@ class ImageTextEditorApp:
         align_row = ttk.Frame(panel)
         align_row.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(align_row, text="对齐:").pack(side=tk.LEFT)
-        self.var_align = tk.StringVar(value="center")
+        self.var_align = tk.StringVar(value="left")
         for val, label in [("left", "左"), ("center", "中"), ("right", "右")]:
             ttk.Radiobutton(
                 align_row, text=label, value=val, variable=self.var_align, command=self._apply_panel_changes
@@ -443,24 +527,117 @@ class ImageTextEditorApp:
             side=tk.LEFT, padx=4
         )
 
-        ttk.Label(panel, text="已识别文字框列表:", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(6, 4))
-        self.listbox = tk.Listbox(panel, height=8)
-        self.listbox.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        ttk.Label(panel, text="当前图片文字框列表:", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(6, 4))
+        self.listbox = tk.Listbox(panel, height=9, exportselection=False)
+        self.listbox.pack(fill=tk.BOTH, expand=True)
         self.listbox.bind("<<ListboxSelect>>", self._on_list_select)
 
-        ttk.Button(panel, text="删除选中文字框", command=self.delete_selected).pack(fill=tk.X)
-
-        self.status_var = tk.StringVar(value="提示：点击「一键识别全部文字」自动将图中文字转为可编辑文字框，或直接鼠标框选。")
+        self.status_var = tk.StringVar(value="请点击左上角「打开图片(可多选)...」导入一张或多张图片开始编辑。")
         ttk.Label(self.root, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W, padding=(8, 4)).pack(
             side=tk.BOTTOM, fill=tk.X
         )
 
+        # Ctrl+C shortcut to copy current edited image when not editing text
+        self.root.bind("<Control-c>", self._on_ctrl_c)
+
+    def _on_ctrl_c(self, event):
+        if self.root.focus_get() == self.txt_content:
+            return
+        self.copy_current_image()
+
+    def copy_current_image(self):
+        doc = self._current_doc()
+        if not doc:
+            messagebox.showinfo("提示", "请先打开图片。")
+            return
+        self.is_comparing = False
+        self._render_composite()
+        ok = copy_image_to_clipboard(doc["composed_img"])
+        if ok:
+            self.status_var.set(f"已复制「{doc['name']}」到剪贴板，可直接 Ctrl+V 粘贴到微信/文档等应用！")
+        else:
+            messagebox.showwarning("复制失败", "当前系统环境不支持直接写入图片剪贴板，请使用「导出图片...」。")
+
+    def open_images(self):
+        paths = filedialog.askopenfilenames(
+            title="选择要编辑的图片（可按住 Ctrl 或 Shift 多选）",
+            filetypes=[("图片文件", "*.png *.jpg *.jpeg *.bmp *.webp"), ("所有文件", "*.*")],
+        )
+        if not paths:
+            return
+
+        added = 0
+        for p in paths:
+            try:
+                img = Image.open(p).convert("RGB")
+                self.docs.append({
+                    "name": os.path.basename(p),
+                    "path": p,
+                    "src_img": img,
+                    "composed_img": img.copy(),
+                    "layers": [],
+                    "selected_idx": -1,
+                    "zoom": 1.0,
+                })
+                added += 1
+            except Exception as exc:
+                messagebox.showerror("打开失败", f"无法读取 {os.path.basename(p)}：{exc}")
+
+        if added > 0:
+            self.active_doc_idx = len(self.docs) - added
+            self._sync_doc_list()
+            self._fit_zoom()
+            self._sync_panel()
+            self._render_composite()
+            self.status_var.set(f"已导入 {added} 张图片，正在识别当前图片文字...")
+            self.auto_recognize_all()
+
+    def close_current_image(self):
+        if not (0 <= self.active_doc_idx < len(self.docs)):
+            return
+        self.docs.pop(self.active_doc_idx)
+        if not self.docs:
+            self.active_doc_idx = -1
+        else:
+            self.active_doc_idx = min(self.active_doc_idx, len(self.docs) - 1)
+        self._sync_doc_list()
+        self._fit_zoom()
+        self._sync_panel()
+        self._render_composite()
+
+    def _sync_doc_list(self):
+        self.doc_listbox.delete(0, tk.END)
+        for i, d in enumerate(self.docs):
+            self.doc_listbox.insert(tk.END, f"{i + 1}. {d['name']}")
+        if 0 <= self.active_doc_idx < len(self.docs):
+            self.doc_listbox.selection_set(self.active_doc_idx)
+
+    def _on_doc_select(self, _event):
+        sel = self.doc_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx == self.active_doc_idx:
+            return
+        self.active_doc_idx = idx
+        self._fit_zoom()
+        self._sync_panel()
+        self._render_composite()
+        doc = self._current_doc()
+        if doc:
+            self.status_var.set(f"已切换到：{doc['name']} ({doc['src_img'].width}×{doc['src_img'].height})")
+
     def auto_recognize_all(self):
-        if self.is_scanning:
+        doc = self._current_doc()
+        if not doc or self.is_scanning:
             return
         self.is_scanning = True
         self.btn_auto_ocr.config(state=tk.DISABLED)
-        self.status_var.set("正在自动识别图片中的文字区域并提取原图字体颜色，请稍候...")
+        self.status_var.set("正在自动识别文字并校准原图字体大小与颜色，请稍候...")
+
+        target_doc = doc
+        default_font_name = self.var_font.get()
+        default_font_path = self.fonts_map.get(default_font_name, "")
 
         def worker():
             new_layers = []
@@ -469,28 +646,31 @@ class ImageTextEditorApp:
                 ocr = self._get_ocr()
                 if ocr is not None:
                     used_ocr = True
-                    arr = np.asarray(self.src_img.convert("RGB"))
+                    arr = np.asarray(target_doc["src_img"].convert("RGB"))
                     result, _ = ocr(arr)
                     if result:
                         for item in result:
-                            pts, text, _score = item[0], item[1], item[2]
+                            pts, text = item[0], str(item[1])
                             xs = [p[0] for p in pts]
                             ys = [p[1] for p in pts]
                             box = (
-                                max(0, int(min(xs)) - 3),
-                                max(0, int(min(ys)) - 3),
-                                min(self.src_img.width, int(max(xs)) + 3),
-                                min(self.src_img.height, int(max(ys)) + 3),
+                                max(0, int(min(xs)) - 2),
+                                max(0, int(min(ys)) - 2),
+                                min(target_doc["src_img"].width, int(max(xs)) + 2),
+                                min(target_doc["src_img"].height, int(max(ys)) + 2),
                             )
-                            info = analyze_text_region(self.src_img, box)
+                            info = analyze_text_region(
+                                target_doc["src_img"], box, default_font_path, text
+                            )
                             new_layers.append({
-                                "box": box,
-                                "text": str(text),
-                                "orig_text": str(text),
+                                "box": info["tight_box"],
+                                "erase_box": box,
+                                "text": text,
+                                "orig_text": text,
                                 "color": info["fg_hex"],
                                 "extracted_color": info["fg_hex"],
                                 "extracted_bg": info["bg_hex"],
-                                "font_name": self.var_font.get(),
+                                "font_name": default_font_name,
                                 "font_size": info["font_size"],
                                 "align": "left",
                                 "erase_mode": "smart",
@@ -498,19 +678,20 @@ class ImageTextEditorApp:
                                 "dirty": False,
                             })
                 else:
-                    boxes = detect_text_boxes_fallback(self.src_img)
+                    boxes = detect_text_boxes_fallback(target_doc["src_img"])
                     for box in boxes:
-                        info = analyze_text_region(self.src_img, box)
+                        info = analyze_text_region(target_doc["src_img"], box, default_font_path, "")
                         new_layers.append({
-                            "box": box,
+                            "box": info["tight_box"],
+                            "erase_box": box,
                             "text": "请在此修改文字",
                             "orig_text": "",
                             "color": info["fg_hex"],
                             "extracted_color": info["fg_hex"],
                             "extracted_bg": info["bg_hex"],
-                            "font_name": self.var_font.get(),
+                            "font_name": default_font_name,
                             "font_size": info["font_size"],
-                            "align": "center",
+                            "align": "left",
                             "erase_mode": "smart",
                             "pad": 2,
                             "dirty": False,
@@ -522,14 +703,15 @@ class ImageTextEditorApp:
                 self.is_scanning = False
                 self.btn_auto_ocr.config(state=tk.NORMAL)
                 if new_layers:
-                    self.layers = new_layers
-                    self.selected_idx = 0
-                    self._sync_panel()
-                    self._render_composite()
-                    mode_tip = "OCR 文字内容与原色" if used_ocr else "文字区域与原色"
-                    self.status_var.set(f"已自动生成 {len(new_layers)} 个可编辑文字框（已提取{mode_tip}），点击任意框即可修改！")
+                    target_doc["layers"] = new_layers
+                    target_doc["selected_idx"] = 0
+                    if self._current_doc() is target_doc:
+                        self._sync_panel()
+                        self._render_composite()
+                    mode_tip = "OCR 文字与原色字号" if used_ocr else "文字区域与原色字号"
+                    self.status_var.set(f"已识别 {len(new_layers)} 处文字（已校准{mode_tip}），点击任意框即可修改！")
                 else:
-                    self.status_var.set("未检测到明显文字，请使用鼠标在文字上手动框选。")
+                    self.status_var.set("未检测到明显文字，请用鼠标在文字上手动框选。")
 
             self.root.after(0, finish)
 
@@ -544,37 +726,14 @@ class ImageTextEditorApp:
             self.canvas.config(cursor="tcross")
             self.status_var.set("吸管模式：点击图片任意位置提取该像素颜色。")
 
-    def open_image(self):
-        path = filedialog.askopenfilename(
-            title="选择要编辑的图片",
-            filetypes=[("图片文件", "*.png *.jpg *.jpeg *.bmp *.webp"), ("所有文件", "*.*")],
-        )
-        if not path:
+    def export_current_image(self):
+        doc = self._current_doc()
+        if not doc:
+            messagebox.showinfo("提示", "请先打开图片。")
             return
-        try:
-            self.src_img = Image.open(path).convert("RGB")
-            self.layers.clear()
-            self.selected_idx = -1
-            self._fit_zoom()
-            self._sync_panel()
-            self._render_composite()
-            self.status_var.set(f"已打开：{os.path.basename(path)}，正在自动识别文字...")
-            self.auto_recognize_all()
-        except Exception as exc:
-            messagebox.showerror("打开失败", f"无法读取图片：{exc}")
-
-    def reset_sample(self):
-        self.src_img = create_sample_image()
-        self.layers.clear()
-        self.selected_idx = -1
-        self._fit_zoom()
-        self._sync_panel()
-        self._render_composite()
-        self.status_var.set("已恢复内置示例图，可点击「一键识别全部文字」")
-
-    def export_image(self):
         path = filedialog.asksaveasfilename(
             title="导出编辑后的图片",
+            initialfile=f"edited_{doc['name']}",
             defaultextension=".png",
             filetypes=[("PNG 图片", "*.png"), ("JPEG 图片", "*.jpg")],
         )
@@ -583,47 +742,62 @@ class ImageTextEditorApp:
         try:
             self.is_comparing = False
             self._render_composite()
-            self.composed_img.save(path)
+            doc["composed_img"].save(path)
             self.status_var.set(f"已导出：{path}")
             messagebox.showinfo("导出成功", f"图片已保存至：\n{path}")
         except Exception as exc:
             messagebox.showerror("导出失败", str(exc))
 
     def _fit_zoom(self):
+        doc = self._current_doc()
+        if not doc:
+            return
         self.root.update_idletasks()
         cw = max(400, self.canvas.winfo_width() - 24)
         ch = max(320, self.canvas.winfo_height() - 24)
-        self.zoom = min(1.0, cw / self.src_img.width, ch / self.src_img.height)
+        src = doc["src_img"]
+        doc["zoom"] = min(1.0, cw / src.width, ch / src.height)
         self._render_composite()
 
     def _canvas_to_img(self, cx: float, cy: float) -> tuple[int, int]:
-        ix = int(self.canvas.canvasx(cx) / self.zoom)
-        iy = int(self.canvas.canvasy(cy) / self.zoom)
+        doc = self._current_doc()
+        if not doc:
+            return (0, 0)
+        z = doc["zoom"]
+        src = doc["src_img"]
+        ix = int(self.canvas.canvasx(cx) / z)
+        iy = int(self.canvas.canvasy(cy) / z)
         return (
-            max(0, min(self.src_img.width, ix)),
-            max(0, min(self.src_img.height, iy)),
+            max(0, min(src.width, ix)),
+            max(0, min(src.height, iy)),
         )
 
     def _on_canvas_down(self, event):
+        doc = self._current_doc()
+        if not doc:
+            return
         ix, iy = self._canvas_to_img(event.x, event.y)
+        src = doc["src_img"]
+
         if self.mode == "eyedropper":
-            px = min(self.src_img.width - 1, ix)
-            py = min(self.src_img.height - 1, iy)
-            r, g, b = self.src_img.getpixel((px, py))
+            px = min(src.width - 1, ix)
+            py = min(src.height - 1, iy)
+            r, g, b = src.getpixel((px, py))
             hex_c = rgb_to_hex(r, g, b)
-            if 0 <= self.selected_idx < len(self.layers):
-                self.layers[self.selected_idx]["color"] = hex_c
-                self.layers[self.selected_idx]["dirty"] = True
+            idx = doc["selected_idx"]
+            if 0 <= idx < len(doc["layers"]):
+                doc["layers"][idx]["color"] = hex_c
+                doc["layers"][idx]["dirty"] = True
                 self._sync_panel()
                 self._render_composite()
             self.set_mode("draw")
             self.status_var.set(f"吸管取色成功：{hex_c.upper()}")
             return
 
-        for idx in range(len(self.layers) - 1, -1, -1):
-            bx1, by1, bx2, by2 = self.layers[idx]["box"]
-            if bx1 <= ix <= bx2 and by1 <= iy <= by2:
-                self.selected_idx = idx
+        for idx in range(len(doc["layers"]) - 1, -1, -1):
+            bx1, by1, bx2, by2 = doc["layers"][idx]["box"]
+            if bx1 - 4 <= ix <= bx2 + 4 and by1 - 4 <= iy <= by2 + 4:
+                doc["selected_idx"] = idx
                 self._sync_panel()
                 self._render_composite()
                 self.txt_content.focus_set()
@@ -634,16 +808,19 @@ class ImageTextEditorApp:
         self.drag_rect_id = self.canvas.create_rectangle(sx, sy, sx, sy, outline="#2563eb", width=2, dash=(4, 2))
 
     def _on_canvas_move(self, event):
-        if not self.drag_start or not self.drag_rect_id:
+        doc = self._current_doc()
+        if not doc or not self.drag_start or not self.drag_rect_id:
             return
-        x0 = self.drag_start[0] * self.zoom
-        y0 = self.drag_start[1] * self.zoom
+        z = doc["zoom"]
+        x0 = self.drag_start[0] * z
+        y0 = self.drag_start[1] * z
         x1 = self.canvas.canvasx(event.x)
         y1 = self.canvas.canvasy(event.y)
         self.canvas.coords(self.drag_rect_id, x0, y0, x1, y1)
 
     def _on_canvas_up(self, event):
-        if not self.drag_start:
+        doc = self._current_doc()
+        if not doc or not self.drag_start:
             return
         ix, iy = self._canvas_to_img(event.x, event.y)
         x1, x2 = sorted([self.drag_start[0], ix])
@@ -656,38 +833,42 @@ class ImageTextEditorApp:
         if (x2 - x1) < 12 or (y2 - y1) < 10:
             return
 
-        info = analyze_text_region(self.src_img, (x1, y1, x2, y2))
         recognized_text = "修改后的文字"
         try:
             ocr = self._get_ocr()
             if ocr is not None:
-                crop_arr = np.asarray(self.src_img.crop((x1, y1, x2, y2)).convert("RGB"))
+                crop_arr = np.asarray(doc["src_img"].crop((x1, y1, x2, y2)).convert("RGB"))
                 res, _ = ocr(crop_arr)
                 if res:
                     recognized_text = " ".join(item[1] for item in res)
         except Exception:
             pass
 
+        font_name = self.var_font.get()
+        font_path = self.fonts_map.get(font_name, "")
+        info = analyze_text_region(doc["src_img"], (x1, y1, x2, y2), font_path, recognized_text)
+
         layer = {
-            "box": (x1, y1, x2, y2),
+            "box": info["tight_box"],
+            "erase_box": (x1, y1, x2, y2),
             "text": recognized_text,
             "orig_text": recognized_text,
             "color": info["fg_hex"],
             "extracted_color": info["fg_hex"],
             "extracted_bg": info["bg_hex"],
-            "font_name": self.var_font.get(),
+            "font_name": font_name,
             "font_size": info["font_size"],
-            "align": "center",
+            "align": "left",
             "erase_mode": "smart",
             "pad": 2,
             "dirty": True,
         }
-        self.layers.append(layer)
-        self.selected_idx = len(self.layers) - 1
+        doc["layers"].append(layer)
+        doc["selected_idx"] = len(doc["layers"]) - 1
         self._sync_panel()
         self._render_composite()
         self.txt_content.focus_set()
-        self.status_var.set(f"已提取原图字体颜色：{info['fg_hex'].upper()}")
+        self.status_var.set(f"已提取原图字体颜色：{info['fg_hex'].upper()} · 字号 {info['font_size']}px")
 
     def _start_compare(self, _event):
         self.is_comparing = True
@@ -699,11 +880,21 @@ class ImageTextEditorApp:
 
     def _sync_panel(self):
         self.listbox.delete(0, tk.END)
-        for l in self.layers:
+        doc = self._current_doc()
+        if not doc:
+            self.color_swatch.config(bg="#000000")
+            self.var_hex.set("-")
+            self.lbl_bg_info.config(text="识别背景色: -")
+            self.txt_content.delete("1.0", tk.END)
+            return
+
+        for l in doc["layers"]:
             self.listbox.insert(tk.END, f"[{l['color'].upper()}] {l['text'][:20]}")
-        if 0 <= self.selected_idx < len(self.layers):
-            self.listbox.selection_set(self.selected_idx)
-            l = self.layers[self.selected_idx]
+
+        idx = doc["selected_idx"]
+        if 0 <= idx < len(doc["layers"]):
+            self.listbox.selection_set(idx)
+            l = doc["layers"][idx]
             self.color_swatch.config(bg=l["color"])
             self.var_hex.set(l["color"].upper())
             self.lbl_bg_info.config(text=f"识别背景色: {l['extracted_bg'].upper()}")
@@ -721,17 +912,25 @@ class ImageTextEditorApp:
             self.txt_content.delete("1.0", tk.END)
 
     def _on_text_change(self, _event):
-        if not (0 <= self.selected_idx < len(self.layers)):
+        doc = self._current_doc()
+        if not doc:
             return
-        l = self.layers[self.selected_idx]
+        idx = doc["selected_idx"]
+        if not (0 <= idx < len(doc["layers"])):
+            return
+        l = doc["layers"][idx]
         l["text"] = self.txt_content.get("1.0", "end-1c")
         l["dirty"] = True
         self._render_composite()
 
     def _apply_panel_changes(self):
-        if not (0 <= self.selected_idx < len(self.layers)):
+        doc = self._current_doc()
+        if not doc:
             return
-        l = self.layers[self.selected_idx]
+        idx = doc["selected_idx"]
+        if not (0 <= idx < len(doc["layers"])):
+            return
+        l = doc["layers"][idx]
         l["font_name"] = self.var_font.get()
         try:
             l["font_size"] = max(8, min(260, int(self.var_size.get())))
@@ -747,51 +946,67 @@ class ImageTextEditorApp:
         self._render_composite()
 
     def choose_color(self):
-        if not (0 <= self.selected_idx < len(self.layers)):
+        doc = self._current_doc()
+        if not doc:
             return
-        curr = self.layers[self.selected_idx]["color"]
+        idx = doc["selected_idx"]
+        if not (0 <= idx < len(doc["layers"])):
+            return
+        curr = doc["layers"][idx]["color"]
         res = colorchooser.askcolor(color=curr, title="选择字体颜色")
         if res and res[1]:
-            self.layers[self.selected_idx]["color"] = res[1]
-            self.layers[self.selected_idx]["dirty"] = True
+            doc["layers"][idx]["color"] = res[1]
+            doc["layers"][idx]["dirty"] = True
             self._sync_panel()
             self._render_composite()
 
     def reset_extracted_color(self):
-        if not (0 <= self.selected_idx < len(self.layers)):
+        doc = self._current_doc()
+        if not doc:
             return
-        l = self.layers[self.selected_idx]
+        idx = doc["selected_idx"]
+        if not (0 <= idx < len(doc["layers"])):
+            return
+        l = doc["layers"][idx]
         l["color"] = l["extracted_color"]
         self._sync_panel()
         self._render_composite()
         self.status_var.set(f"已恢复原图字体颜色 {l['extracted_color'].upper()}")
 
     def _on_list_select(self, _event):
+        doc = self._current_doc()
+        if not doc:
+            return
         sel = self.listbox.curselection()
         if not sel:
             return
-        self.selected_idx = int(sel[0])
-        self._sync_panel()
-        self._render_composite()
-
-    def delete_selected(self):
-        if not (0 <= self.selected_idx < len(self.layers)):
-            return
-        self.layers.pop(self.selected_idx)
-        self.selected_idx = len(self.layers) - 1
+        doc["selected_idx"] = int(sel[0])
         self._sync_panel()
         self._render_composite()
 
     def _render_composite(self):
+        doc = self._current_doc()
+        self.canvas.delete("all")
+        if not doc:
+            self.canvas.create_text(
+                420,
+                260,
+                text="请点击左上角「打开图片(可多选)...」导入图片开始编辑",
+                fill="#475569",
+                font=("Microsoft YaHei", 13),
+            )
+            return
+
+        src = doc["src_img"]
         if self.is_comparing:
-            self.composed_img = self.src_img.copy()
+            doc["composed_img"] = src.copy()
         else:
-            img = self.src_img.copy()
-            for l in self.layers:
-                # Only erase & re-draw once the user modifies this box (or manually drew it)
+            img = src.copy()
+            for l in doc["layers"]:
                 if not l.get("dirty", True):
                     continue
-                img = erase_region_smart(img, self.src_img, l["box"], l["pad"], l["erase_mode"], l["extracted_bg"])
+                e_box = l.get("erase_box", l["box"])
+                img = erase_region_smart(img, src, e_box, l["pad"], l["erase_mode"], l["extracted_bg"])
                 text = l["text"].strip()
                 if text:
                     draw = ImageDraw.Draw(img)
@@ -805,29 +1020,30 @@ class ImageTextEditorApp:
                     bbox = draw.multiline_textbbox((0, 0), text, font=font)
                     tw = bbox[2] - bbox[0]
                     th = bbox[3] - bbox[1]
+                    # Align vertically to exact tight foreground center and anchor horizontally
                     ty = y1 + (y2 - y1 - th) / 2 - bbox[1]
                     if l["align"] == "center":
                         tx = x1 + (x2 - x1 - tw) / 2 - bbox[0]
                     elif l["align"] == "right":
-                        tx = x2 - tw - 4 - bbox[0]
+                        tx = x2 - tw - bbox[0]
                     else:
-                        tx = x1 + 4 - bbox[0]
+                        tx = x1 - bbox[0]
                     draw.multiline_text((tx, ty), text, fill=l["color"], font=font, align=l["align"])
-            self.composed_img = img
+            doc["composed_img"] = img
 
-        disp_w = max(1, int(self.composed_img.width * self.zoom))
-        disp_h = max(1, int(self.composed_img.height * self.zoom))
-        disp_img = self.composed_img.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+        z = doc["zoom"]
+        disp_w = max(1, int(doc["composed_img"].width * z))
+        disp_h = max(1, int(doc["composed_img"].height * z))
+        disp_img = doc["composed_img"].resize((disp_w, disp_h), Image.Resampling.LANCZOS)
         self.tk_img = ImageTk.PhotoImage(disp_img)
 
-        self.canvas.delete("all")
         self.canvas.config(scrollregion=(0, 0, disp_w, disp_h))
         self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_img)
 
         if not self.is_comparing:
-            for idx, l in enumerate(self.layers):
-                x1, y1, x2, y2 = [c * self.zoom for c in l["box"]]
-                is_sel = idx == self.selected_idx
+            for idx, l in enumerate(doc["layers"]):
+                x1, y1, x2, y2 = [c * z for c in l["box"]]
+                is_sel = idx == doc["selected_idx"]
                 self.canvas.create_rectangle(
                     x1,
                     y1,
