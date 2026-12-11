@@ -25,7 +25,7 @@ jobs:
 
       - name: Build EXE with PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "ImageTextEditor" image_text_editor.py
+          pyinstaller --noconfirm --onefile --windowed --collect-all rapidocr_onnxruntime --collect-all onnxruntime --name "ImageTextEditor" image_text_editor.py
 
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
