@@ -1,3 +1,4 @@
+import difflib
 import io
 import os
 import sys
@@ -31,7 +32,7 @@ def copy_image_to_clipboard(img: Image.Image) -> bool:
 
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="BMP")
-    dib_data = buf.getvalue()[14:]  # Strip 14-byte BMP file header to get DIB
+    dib_data = buf.getvalue()[14:]
 
     CF_DIB = 8
     GHND = 0x0042
@@ -76,7 +77,6 @@ def copy_image_to_clipboard(img: Image.Image) -> bool:
         if not user32.SetClipboardData(CF_DIB, h_mem):
             kernel32.GlobalFree(h_mem)
             return False
-        # Clipboard now owns h_mem
         return True
     finally:
         user32.CloseClipboard()
@@ -93,13 +93,37 @@ def hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
 
 
+def has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 def find_windows_fonts() -> dict[str, str]:
-    """Locate common Chinese & English fonts on Windows (with fallback)."""
+    """Locate common Chinese & English fonts (Regular + Bold) on Windows."""
     candidates = {
-        "微软雅黑 (Microsoft YaHei)": [
+        "微软雅黑 (常规)": [
             r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\msyhbd.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ],
+        "微软雅黑 (粗体)": [
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\msyh.ttc",
+        ],
+        "Segoe UI (常规)": [
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+        "Segoe UI (粗体)": [
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ],
+        "Arial (常规)": [
+            r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+        "Arial (粗体)": [
+            r"C:\Windows\Fonts\arialbd.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
         ],
         "黑体 (SimHei)": [
             r"C:\Windows\Fonts\simhei.ttf",
@@ -111,10 +135,6 @@ def find_windows_fonts() -> dict[str, str]:
         ],
         "楷体 (KaiTi)": [
             r"C:\Windows\Fonts\simkai.ttf",
-        ],
-        "Arial / 无衬线": [
-            r"C:\Windows\Fonts\arial.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ],
     }
     found = {}
@@ -129,18 +149,15 @@ def find_windows_fonts() -> dict[str, str]:
 
 
 def solve_font_size_for_height(font_path: str, target_ink_h: int, sample_text: str) -> int:
-    """
-    Binary-search Pillow truetype font_size so the rendered ink height
-    matches the measured pixel height of the original text in the image.
-    """
+    """Binary-search Pillow font_size so rendered ink height matches target_ink_h."""
     if not font_path or target_ink_h <= 4:
         return max(12, target_ink_h)
 
     probe = sample_text.strip() or "测试Ag"
-    probe = probe.splitlines()[0][:12]
+    probe = probe.splitlines()[0][:16]
 
     low, high = 6, 300
-    best_size = max(12, int(round(target_ink_h * 1.15)))
+    best_size = max(12, int(round(target_ink_h)))
     best_diff = 10**9
 
     while low <= high:
@@ -164,19 +181,100 @@ def solve_font_size_for_height(font_path: str, target_ink_h: int, sample_text: s
     return best_size
 
 
+def estimate_is_bold(fg_mask: np.ndarray, tight_h: int) -> bool:
+    """Estimate whether strokes are bold from horizontal run-lengths relative to text height."""
+    if tight_h <= 6 or np.sum(fg_mask) < 8:
+        return False
+    runs = []
+    h, w = fg_mask.shape
+    for y in range(h):
+        row = fg_mask[y]
+        cur = 0
+        for x in range(w):
+            if row[x]:
+                cur += 1
+            elif cur > 0:
+                runs.append(cur)
+                cur = 0
+        if cur > 0:
+            runs.append(cur)
+    if not runs:
+        return False
+    med_stroke = float(np.median(runs))
+    return (med_stroke / max(1, tight_h)) >= 0.135
+
+
+def pick_best_font_name(
+    fonts_map: dict[str, str],
+    text: str,
+    is_bold: bool,
+    tight_box: tuple[int, int, int, int],
+    fallback_name: str,
+) -> str:
+    """
+    Automatically pick the best matching system font (Chinese vs Latin, Regular vs Bold)
+    and compare rendered width/height aspect ratio against the original box.
+    """
+    cjk = has_cjk(text)
+    if cjk:
+        candidates = (
+            ["微软雅黑 (粗体)", "黑体 (SimHei)", "微软雅黑 (常规)"]
+            if is_bold
+            else ["微软雅黑 (常规)", "宋体 (SimSun)", "楷体 (KaiTi)"]
+        )
+    else:
+        candidates = (
+            ["Segoe UI (粗体)", "Arial (粗体)", "Segoe UI (常规)"]
+            if is_bold
+            else ["Segoe UI (常规)", "Arial (常规)", "微软雅黑 (常规)"]
+        )
+
+    avail = [c for c in candidates if c in fonts_map]
+    if not avail:
+        return fallback_name
+
+    tw_orig = max(1, tight_box[2] - tight_box[0])
+    th_orig = max(1, tight_box[3] - tight_box[1])
+    orig_ratio = tw_orig / th_orig
+
+    probe = text.strip().splitlines()[0] if text.strip() else ""
+    if len(probe) < 2:
+        return avail[0]
+
+    best_name = avail[0]
+    best_err = 10**9
+    for name in avail:
+        fp = fonts_map[name]
+        if not fp:
+            continue
+        sz = solve_font_size_for_height(fp, th_orig, probe)
+        try:
+            f = ImageFont.truetype(fp, sz)
+            bb = f.getbbox(probe)
+            rw = max(1, bb[2] - bb[0])
+            rh = max(1, bb[3] - bb[1])
+            err = abs((rw / rh) - orig_ratio)
+            if err < best_err:
+                best_err = err
+                best_name = name
+        except Exception:
+            continue
+    return best_name
+
+
 def analyze_text_region(
     src_img: Image.Image,
     box: tuple[int, int, int, int],
-    font_path: str = "",
+    fonts_map: dict[str, str],
     sample_text: str = "",
+    fallback_font: str = "",
 ) -> dict:
     """
     Analyze a bounding box (x1, y1, x2, y2) on src_img:
     1. Estimate background color from 2px perimeter.
     2. Separate foreground text pixels via perceptual distance + Otsu threshold.
-    3. Extract exact original font color from the top 25% highest-contrast core pixels
-       (prevents anti-aliasing edge pixels from shifting the true ink color).
-    4. Calibrate font_size against Pillow's actual rendered ink height.
+    3. Extract unbiased original font color from the [35%, 85%] contrast percentile band.
+    4. Detect Bold vs Regular stroke width & best matching system font + calibrated font size.
     """
     w_img, h_img = src_img.size
     x1 = max(0, min(w_img - 1, int(box[0])))
@@ -230,21 +328,37 @@ def analyze_text_region(
     fg_count = int(np.sum(fg_mask))
 
     tight_box = (x1, y1, x2, y2)
-    est_size = max(14, int(round(h * 0.9)))
+    is_bold = False
+    best_font = fallback_font
+    est_size = max(14, int(round(h * 0.85)))
+
     if fg_count >= 4:
         fg_rgb = arr[fg_mask]
         fg_dist = dist[fg_mask]
-        order = np.argsort(-fg_dist)
-        # Top 25% highest-contrast core pixels avoids anti-aliasing tinting
-        core_n = max(4, int(np.ceil(fg_count * 0.25)))
-        core_rgb = fg_rgb[order[:core_n]]
-        est_fg = np.median(core_rgb, axis=0)
+        order = np.argsort(fg_dist)
+        lo_idx = int(fg_count * 0.35)
+        hi_idx = max(lo_idx + 1, int(fg_count * 0.85))
+        band_rgb = fg_rgb[order[lo_idx:hi_idx]]
+        est_fg = np.median(band_rgb, axis=0)
 
-        ys, xs = np.where(fg_mask)
-        min_fy, max_fy = int(np.min(ys)), int(np.max(ys))
-        min_fx, max_fx = int(np.min(xs)), int(np.max(xs))
+        row_counts = np.sum(fg_mask, axis=1)
+        col_counts = np.sum(fg_mask, axis=0)
+        valid_rows = np.where(row_counts >= max(1, int(w * 0.015)))[0]
+        valid_cols = np.where(col_counts >= 1)[0]
+        if len(valid_rows) > 0 and len(valid_cols) > 0:
+            min_fy, max_fy = int(valid_rows[0]), int(valid_rows[-1])
+            min_fx, max_fx = int(valid_cols[0]), int(valid_cols[-1])
+        else:
+            ys, xs = np.where(fg_mask)
+            min_fy, max_fy = int(np.min(ys)), int(np.max(ys))
+            min_fx, max_fx = int(np.min(xs)), int(np.max(xs))
+
         tight_h = max(8, max_fy - min_fy + 1)
         tight_box = (x1 + min_fx, y1 + min_fy, x1 + max_fx + 1, y1 + max_fy + 1)
+        sub_mask = fg_mask[min_fy : max_fy + 1, min_fx : max_fx + 1]
+        is_bold = estimate_is_bold(sub_mask, tight_h)
+        best_font = pick_best_font_name(fonts_map, sample_text, is_bold, tight_box, fallback_font)
+        font_path = fonts_map.get(best_font, "")
         est_size = solve_font_size_for_height(font_path, tight_h, sample_text)
     else:
         max_idx = np.unravel_index(np.argmax(dist), dist.shape)
@@ -254,6 +368,8 @@ def analyze_text_region(
         "fg_hex": rgb_to_hex(est_fg[0], est_fg[1], est_fg[2]),
         "bg_hex": rgb_to_hex(est_bg[0], est_bg[1], est_bg[2]),
         "font_size": est_size,
+        "font_name": best_font,
+        "is_bold": is_bold,
         "tight_box": tight_box,
     }
 
@@ -366,6 +482,87 @@ def erase_region_smart(
     return out
 
 
+def render_partial_diff_if_possible(
+    img: Image.Image,
+    src_img: Image.Image,
+    layer: dict,
+    fonts_map: dict[str, str],
+) -> Image.Image | None:
+    """
+    When the user only modified part of a single-line text (e.g. changing a few digits
+    or one word), only erase & redraw the changed horizontal span using that exact
+    span's local color, bold weight, and font size—leaving unchanged words 100% original!
+    """
+    orig = layer.get("orig_text", "")
+    new_text = layer.get("text", "")
+    if not orig or orig == new_text or "\n" in orig or "\n" in new_text:
+        return None
+    if layer.get("manual_override", False):
+        return None
+
+    sm = difflib.SequenceMatcher(None, orig, new_text)
+    opcodes = [op for op in sm.get_opcodes() if op[0] != "equal"]
+    if len(opcodes) != 1:
+        return None
+
+    tag, i1, i2, j1, j2 = opcodes[0]
+    if tag != "replace" or (i2 - i1) == 0 or (j2 - j1) == 0:
+        return None
+    # Only use partial diff when the edit is a localized sub-span (< 65% of the line)
+    if (i2 - i1) / max(1, len(orig)) > 0.65:
+        return None
+
+    x1, y1, x2, y2 = layer["box"]
+    total_w = max(1, x2 - x1)
+    fpath = fonts_map.get(layer["font_name"], "")
+    try:
+        ref_font = ImageFont.truetype(fpath, layer["font_size"]) if fpath else ImageFont.load_default()
+        full_len = max(1.0, float(ref_font.getlength(orig)))
+        sub_x1 = x1 + int(round((float(ref_font.getlength(orig[:i1])) / full_len) * total_w))
+        sub_x2 = x1 + int(round((float(ref_font.getlength(orig[:i2])) / full_len) * total_w))
+    except Exception:
+        sub_x1 = x1 + int(round((i1 / len(orig)) * total_w))
+        sub_x2 = x1 + int(round((i2 / len(orig)) * total_w))
+
+    if sub_x2 - sub_x1 < 6:
+        return None
+
+    sub_orig = orig[i1:i2]
+    sub_new = new_text[j1:j2]
+    # Analyze ONLY the changed sub-region for exact local color, bold weight & size
+    local_info = analyze_text_region(
+        src_img,
+        (max(0, sub_x1 - 2), max(0, y1 - 2), min(src_img.width, sub_x2 + 2), min(src_img.height, y2 + 2)),
+        fonts_map,
+        sub_orig,
+        layer["font_name"],
+    )
+
+    out = erase_region_smart(
+        img,
+        src_img,
+        (sub_x1 - 1, y1 - 1, sub_x2 + 1, y2 + 1),
+        layer["pad"],
+        layer["erase_mode"],
+        local_info["bg_hex"],
+    )
+    draw = ImageDraw.Draw(out)
+    local_fpath = fonts_map.get(local_info["font_name"], fpath)
+    try:
+        font = ImageFont.truetype(local_fpath, local_info["font_size"]) if local_fpath else ImageFont.load_default()
+    except Exception:
+        font = ImageFont.load_default()
+
+    lx1, ly1, lx2, ly2 = local_info["tight_box"]
+    bb = draw.textbbox((0, 0), sub_new, font=font)
+    tw = bb[2] - bb[0]
+    th = bb[3] - bb[1]
+    tx = lx1 + (lx2 - lx1 - tw) / 2 - bb[0]
+    ty = ly1 + (ly2 - ly1 - th) / 2 - bb[1]
+    draw.text((tx, ty), sub_new, fill=local_info["fg_hex"], font=font)
+    return out
+
+
 class ImageTextEditorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -374,7 +571,7 @@ class ImageTextEditorApp:
         self.root.minsize(960, 640)
 
         self.fonts_map = find_windows_fonts()
-        self.docs: list[dict] = []  # Multi-image documents
+        self.docs: list[dict] = []
         self.active_doc_idx: int = -1
 
         self.tk_img = None
@@ -427,7 +624,6 @@ class ImageTextEditorApp:
         main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_pane.pack(fill=tk.BOTH, expand=True)
 
-        # Left Image Queue Panel (Multi-image switcher)
         doc_panel = ttk.Frame(main_pane, padding=(8, 10), width=190)
         main_pane.add(doc_panel, weight=0)
         ttk.Label(doc_panel, text="已打开图片列表", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(0, 6))
@@ -435,7 +631,6 @@ class ImageTextEditorApp:
         self.doc_listbox.pack(fill=tk.BOTH, expand=True)
         self.doc_listbox.bind("<<ListboxSelect>>", self._on_doc_select)
 
-        # Center Canvas area
         canvas_frame = ttk.Frame(main_pane)
         main_pane.add(canvas_frame, weight=3)
 
@@ -452,7 +647,6 @@ class ImageTextEditorApp:
         self.canvas.bind("<B1-Motion>", self._on_canvas_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_up)
 
-        # Right Inspector Panel
         panel = ttk.Frame(main_pane, padding=14, width=340)
         main_pane.add(panel, weight=1)
 
@@ -473,7 +667,7 @@ class ImageTextEditorApp:
         self.lbl_bg_info = ttk.Label(color_frame, text="识别背景色: -", font=("Microsoft YaHei", 8))
         self.lbl_bg_info.pack(anchor=tk.W, pady=(6, 0))
 
-        ttk.Label(panel, text="文字内容 (点击图片上的框即可直接修改):").pack(anchor=tk.W)
+        ttk.Label(panel, text="文字内容 (仅改部分字时会自动保留其余原图像素):").pack(anchor=tk.W)
         self.txt_content = tk.Text(panel, height=3, font=("Microsoft YaHei", 10))
         self.txt_content.pack(fill=tk.X, pady=(4, 10))
         self.txt_content.bind("<KeyRelease>", self._on_text_change)
@@ -490,13 +684,16 @@ class ImageTextEditorApp:
             width=18,
         )
         cmb_font.pack(side=tk.LEFT, padx=(6, 8), fill=tk.X, expand=True)
-        cmb_font.bind("<<ComboboxSelected>>", lambda e: self._apply_panel_changes())
+        cmb_font.bind("<<ComboboxSelected>>", lambda e: self._apply_panel_changes(override=True))
 
         ttk.Label(font_row, text="字号:").pack(side=tk.LEFT)
         self.var_size = tk.IntVar(value=24)
-        spin_size = ttk.Spinbox(font_row, from_=8, to=260, textvariable=self.var_size, width=5, command=self._apply_panel_changes)
+        spin_size = ttk.Spinbox(
+            font_row, from_=8, to=260, textvariable=self.var_size, width=5,
+            command=lambda: self._apply_panel_changes(override=True),
+        )
         spin_size.pack(side=tk.LEFT, padx=(4, 0))
-        spin_size.bind("<Return>", lambda e: self._apply_panel_changes())
+        spin_size.bind("<Return>", lambda e: self._apply_panel_changes(override=True))
 
         align_row = ttk.Frame(panel)
         align_row.pack(fill=tk.X, pady=(0, 10))
@@ -504,7 +701,8 @@ class ImageTextEditorApp:
         self.var_align = tk.StringVar(value="left")
         for val, label in [("left", "左"), ("center", "中"), ("right", "右")]:
             ttk.Radiobutton(
-                align_row, text=label, value=val, variable=self.var_align, command=self._apply_panel_changes
+                align_row, text=label, value=val, variable=self.var_align,
+                command=lambda: self._apply_panel_changes(override=True),
             ).pack(side=tk.LEFT, padx=4)
 
         erase_row = ttk.Frame(panel)
@@ -519,13 +717,14 @@ class ImageTextEditorApp:
             width=12,
         )
         cmb_erase.pack(side=tk.LEFT, padx=6)
-        cmb_erase.bind("<<ComboboxSelected>>", lambda e: self._apply_panel_changes())
+        cmb_erase.bind("<<ComboboxSelected>>", lambda e: self._apply_panel_changes(override=False))
 
         ttk.Label(erase_row, text="扩展:").pack(side=tk.LEFT)
         self.var_pad = tk.IntVar(value=2)
-        ttk.Spinbox(erase_row, from_=0, to=12, textvariable=self.var_pad, width=4, command=self._apply_panel_changes).pack(
-            side=tk.LEFT, padx=4
-        )
+        ttk.Spinbox(
+            erase_row, from_=0, to=12, textvariable=self.var_pad, width=4,
+            command=lambda: self._apply_panel_changes(override=False),
+        ).pack(side=tk.LEFT, padx=4)
 
         ttk.Label(panel, text="当前图片文字框列表:", font=("Microsoft YaHei", 9, "bold")).pack(anchor=tk.W, pady=(6, 4))
         self.listbox = tk.Listbox(panel, height=9, exportselection=False)
@@ -537,10 +736,9 @@ class ImageTextEditorApp:
             side=tk.BOTTOM, fill=tk.X
         )
 
-        # Ctrl+C shortcut to copy current edited image when not editing text
         self.root.bind("<Control-c>", self._on_ctrl_c)
 
-    def _on_ctrl_c(self, event):
+    def _on_ctrl_c(self, _event):
         if self.root.focus_get() == self.txt_content:
             return
         self.copy_current_image()
@@ -554,7 +752,7 @@ class ImageTextEditorApp:
         self._render_composite()
         ok = copy_image_to_clipboard(doc["composed_img"])
         if ok:
-            self.status_var.set(f"已复制「{doc['name']}」到剪贴板，可直接 Ctrl+V 粘贴到微信/文档等应用！")
+            self.status_var.set(f"已复制「{doc['name']}」到剪贴板，可直接 Ctrl+V 粘贴使用！")
         else:
             messagebox.showwarning("复制失败", "当前系统环境不支持直接写入图片剪贴板，请使用「导出图片...」。")
 
@@ -633,11 +831,10 @@ class ImageTextEditorApp:
             return
         self.is_scanning = True
         self.btn_auto_ocr.config(state=tk.DISABLED)
-        self.status_var.set("正在自动识别文字并校准原图字体大小与颜色，请稍候...")
+        self.status_var.set("正在自动识别文字并匹配字体、字号与原图颜色，请稍候...")
 
         target_doc = doc
-        default_font_name = self.var_font.get()
-        default_font_path = self.fonts_map.get(default_font_name, "")
+        fallback_font = self.var_font.get()
 
         def worker():
             new_layers = []
@@ -660,7 +857,7 @@ class ImageTextEditorApp:
                                 min(target_doc["src_img"].height, int(max(ys)) + 2),
                             )
                             info = analyze_text_region(
-                                target_doc["src_img"], box, default_font_path, text
+                                target_doc["src_img"], box, self.fonts_map, text, fallback_font
                             )
                             new_layers.append({
                                 "box": info["tight_box"],
@@ -670,17 +867,20 @@ class ImageTextEditorApp:
                                 "color": info["fg_hex"],
                                 "extracted_color": info["fg_hex"],
                                 "extracted_bg": info["bg_hex"],
-                                "font_name": default_font_name,
+                                "font_name": info["font_name"],
                                 "font_size": info["font_size"],
                                 "align": "left",
                                 "erase_mode": "smart",
                                 "pad": 2,
                                 "dirty": False,
+                                "manual_override": False,
                             })
                 else:
                     boxes = detect_text_boxes_fallback(target_doc["src_img"])
                     for box in boxes:
-                        info = analyze_text_region(target_doc["src_img"], box, default_font_path, "")
+                        info = analyze_text_region(
+                            target_doc["src_img"], box, self.fonts_map, "", fallback_font
+                        )
                         new_layers.append({
                             "box": info["tight_box"],
                             "erase_box": box,
@@ -689,12 +889,13 @@ class ImageTextEditorApp:
                             "color": info["fg_hex"],
                             "extracted_color": info["fg_hex"],
                             "extracted_bg": info["bg_hex"],
-                            "font_name": default_font_name,
+                            "font_name": info["font_name"],
                             "font_size": info["font_size"],
                             "align": "left",
                             "erase_mode": "smart",
                             "pad": 2,
                             "dirty": False,
+                            "manual_override": False,
                         })
             except Exception as exc:
                 self.root.after(0, lambda: messagebox.showerror("识别出错", str(exc)))
@@ -708,8 +909,8 @@ class ImageTextEditorApp:
                     if self._current_doc() is target_doc:
                         self._sync_panel()
                         self._render_composite()
-                    mode_tip = "OCR 文字与原色字号" if used_ocr else "文字区域与原色字号"
-                    self.status_var.set(f"已识别 {len(new_layers)} 处文字（已校准{mode_tip}），点击任意框即可修改！")
+                    mode_tip = "字体、字号与原色" if used_ocr else "文字区域与原色"
+                    self.status_var.set(f"已识别 {len(new_layers)} 处文字（已自动匹配{mode_tip}），点击任意框即可修改！")
                 else:
                     self.status_var.set("未检测到明显文字，请用鼠标在文字上手动框选。")
 
@@ -721,7 +922,7 @@ class ImageTextEditorApp:
         self.mode = mode
         if mode == "draw":
             self.canvas.config(cursor="crosshair")
-            self.status_var.set("手动框选模式：按住鼠标左键框选图片中的文字区域。")
+            self.status_var.set("手动框选模式：按住鼠标左键框选需要修改的那几个字或整行文字。")
         else:
             self.canvas.config(cursor="tcross")
             self.status_var.set("吸管模式：点击图片任意位置提取该像素颜色。")
@@ -788,6 +989,7 @@ class ImageTextEditorApp:
             if 0 <= idx < len(doc["layers"]):
                 doc["layers"][idx]["color"] = hex_c
                 doc["layers"][idx]["dirty"] = True
+                doc["layers"][idx]["manual_override"] = True
                 self._sync_panel()
                 self._render_composite()
             self.set_mode("draw")
@@ -844,9 +1046,9 @@ class ImageTextEditorApp:
         except Exception:
             pass
 
-        font_name = self.var_font.get()
-        font_path = self.fonts_map.get(font_name, "")
-        info = analyze_text_region(doc["src_img"], (x1, y1, x2, y2), font_path, recognized_text)
+        info = analyze_text_region(
+            doc["src_img"], (x1, y1, x2, y2), self.fonts_map, recognized_text, self.var_font.get()
+        )
 
         layer = {
             "box": info["tight_box"],
@@ -856,19 +1058,22 @@ class ImageTextEditorApp:
             "color": info["fg_hex"],
             "extracted_color": info["fg_hex"],
             "extracted_bg": info["bg_hex"],
-            "font_name": font_name,
+            "font_name": info["font_name"],
             "font_size": info["font_size"],
             "align": "left",
             "erase_mode": "smart",
             "pad": 2,
-            "dirty": True,
+            "dirty": False,
+            "manual_override": False,
         }
         doc["layers"].append(layer)
         doc["selected_idx"] = len(doc["layers"]) - 1
         self._sync_panel()
         self._render_composite()
         self.txt_content.focus_set()
-        self.status_var.set(f"已提取原图字体颜色：{info['fg_hex'].upper()} · 字号 {info['font_size']}px")
+        self.status_var.set(
+            f"已自动匹配：{info['font_name']} · {info['font_size']}px · {info['fg_hex'].upper()}"
+        )
 
     def _start_compare(self, _event):
         self.is_comparing = True
@@ -920,10 +1125,10 @@ class ImageTextEditorApp:
             return
         l = doc["layers"][idx]
         l["text"] = self.txt_content.get("1.0", "end-1c")
-        l["dirty"] = True
+        l["dirty"] = l["text"] != l.get("orig_text", "")
         self._render_composite()
 
-    def _apply_panel_changes(self):
+    def _apply_panel_changes(self, override: bool = False):
         doc = self._current_doc()
         if not doc:
             return
@@ -943,6 +1148,8 @@ class ImageTextEditorApp:
         except Exception:
             pass
         l["dirty"] = True
+        if override:
+            l["manual_override"] = True
         self._render_composite()
 
     def choose_color(self):
@@ -957,6 +1164,7 @@ class ImageTextEditorApp:
         if res and res[1]:
             doc["layers"][idx]["color"] = res[1]
             doc["layers"][idx]["dirty"] = True
+            doc["layers"][idx]["manual_override"] = True
             self._sync_panel()
             self._render_composite()
 
@@ -969,6 +1177,7 @@ class ImageTextEditorApp:
             return
         l = doc["layers"][idx]
         l["color"] = l["extracted_color"]
+        l["manual_override"] = False
         self._sync_panel()
         self._render_composite()
         self.status_var.set(f"已恢复原图字体颜色 {l['extracted_color'].upper()}")
@@ -1003,8 +1212,15 @@ class ImageTextEditorApp:
         else:
             img = src.copy()
             for l in doc["layers"]:
-                if not l.get("dirty", True):
+                if not l.get("dirty", False):
                     continue
+
+                # Try partial diff replacement first so unchanged words keep 100% original pixels
+                partial_res = render_partial_diff_if_possible(img, src, l, self.fonts_map)
+                if partial_res is not None:
+                    img = partial_res
+                    continue
+
                 e_box = l.get("erase_box", l["box"])
                 img = erase_region_smart(img, src, e_box, l["pad"], l["erase_mode"], l["extracted_bg"])
                 text = l["text"].strip()
@@ -1020,7 +1236,6 @@ class ImageTextEditorApp:
                     bbox = draw.multiline_textbbox((0, 0), text, font=font)
                     tw = bbox[2] - bbox[0]
                     th = bbox[3] - bbox[1]
-                    # Align vertically to exact tight foreground center and anchor horizontally
                     ty = y1 + (y2 - y1 - th) / 2 - bbox[1]
                     if l["align"] == "center":
                         tx = x1 + (x2 - x1 - tw) / 2 - bbox[0]
