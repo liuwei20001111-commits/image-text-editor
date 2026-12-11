@@ -465,10 +465,16 @@ def erase_region_smart(
     u = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :, None]
     v = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
 
-    left = src_arr[y1:y2, sx1, :][:, None, :]
-    right = src_arr[y1:y2, sx2, :][:, None, :]
-    top = src_arr[sy1, x1:x2, :][None, :, :]
-    bottom = src_arr[sy2, x1:x2, :][None, :, :]
+    bg_rgb = np.array(hex_to_rgb(bg_hex), dtype=np.float32)
+
+    def clean_edge(edge_arr):
+        d = np.sqrt(np.sum((edge_arr - bg_rgb) ** 2, axis=-1, keepdims=True))
+        return np.where(d > 28.0, bg_rgb, edge_arr)
+
+    left = clean_edge(src_arr[y1:y2, sx1, :][:, None, :])
+    right = clean_edge(src_arr[y1:y2, sx2, :][:, None, :])
+    top = clean_edge(src_arr[sy1, x1:x2, :][None, :, :])
+    bottom = clean_edge(src_arr[sy2, x1:x2, :][None, :, :])
 
     w_l = 1.0 / (u + 0.08)
     w_r = 1.0 / (1.0 - u + 0.08)
@@ -524,7 +530,35 @@ def render_partial_diff_if_possible(
         sub_x1 = x1 + int(round((i1 / len(orig)) * total_w))
         sub_x2 = x1 + int(round((i2 / len(orig)) * total_w))
 
-    if sub_x2 - sub_x1 < 6:
+    # Snap sub_x1 / sub_x2 to nearest whitespace column so neighboring glyphs are never clipped
+    try:
+        line_crop = src_img.crop((x1, y1, x2, y2)).convert("RGB")
+        line_arr = np.asarray(line_crop, dtype=np.float32)
+        bg_ref = np.array(hex_to_rgb(layer["extracted_bg"]), dtype=np.float32)
+        line_dist = np.sqrt(np.sum((line_arr - bg_ref) ** 2, axis=2))
+        col_ink = np.sum(line_dist > 28.0, axis=0)
+
+        def snap_gap(gx: int) -> int:
+            rel = max(0, min(len(col_ink) - 1, gx - x1))
+            best_r = rel
+            best_v = col_ink[rel]
+            for offset in range(1, 9):
+                for cand in (rel - offset, rel + offset):
+                    if 0 <= cand < len(col_ink) and col_ink[cand] < best_v:
+                        best_v = col_ink[cand]
+                        best_r = cand
+                        if best_v == 0:
+                            return x1 + best_r
+            return x1 + best_r
+
+        if i1 > 0:
+            sub_x1 = snap_gap(sub_x1)
+        if i2 < len(orig):
+            sub_x2 = snap_gap(sub_x2)
+    except Exception:
+        pass
+
+    if sub_x2 - sub_x1 < 4:
         return None
 
     sub_orig = orig[i1:i2]
@@ -553,13 +587,21 @@ def render_partial_diff_if_possible(
     except Exception:
         font = ImageFont.load_default()
 
-    lx1, ly1, lx2, ly2 = local_info["tight_box"]
-    bb = draw.textbbox((0, 0), sub_new, font=font)
-    tw = bb[2] - bb[0]
-    th = bb[3] - bb[1]
-    tx = lx1 + (lx2 - lx1 - tw) / 2 - bb[0]
-    ty = ly1 + (ly2 - ly1 - th) / 2 - bb[1]
-    draw.text((tx, ty), sub_new, fill=local_info["fg_hex"], font=font)
+    # Lock typographic baseline to the original line so letters never jump up/down
+    try:
+        orig_line_bb = ref_font.getbbox(orig, anchor="ls")
+        baseline_y = y1 - orig_line_bb[1]
+        sub_bb = font.getbbox(sub_new, anchor="ls")
+        lx1, _ly1, lx2, _ly2 = local_info["tight_box"]
+        sub_w = sub_bb[2] - sub_bb[0]
+        tx = lx1 + (lx2 - lx1 - sub_w) / 2 - sub_bb[0]
+        draw.text((tx, baseline_y), sub_new, fill=local_info["fg_hex"], font=font, anchor="ls")
+    except Exception:
+        lx1, ly1, lx2, ly2 = local_info["tight_box"]
+        bb = draw.textbbox((0, 0), sub_new, font=font)
+        tx = lx1 + (lx2 - lx1 - (bb[2] - bb[0])) / 2 - bb[0]
+        ty = ly1 + (ly2 - ly1 - (bb[3] - bb[1])) / 2 - bb[1]
+        draw.text((tx, ty), sub_new, fill=local_info["fg_hex"], font=font)
     return out
 
 
@@ -1233,17 +1275,35 @@ class ImageTextEditorApp:
                         font = ImageFont.load_default()
 
                     x1, y1, x2, y2 = l["box"]
-                    bbox = draw.multiline_textbbox((0, 0), text, font=font)
-                    tw = bbox[2] - bbox[0]
-                    th = bbox[3] - bbox[1]
-                    ty = y1 + (y2 - y1 - th) / 2 - bbox[1]
-                    if l["align"] == "center":
-                        tx = x1 + (x2 - x1 - tw) / 2 - bbox[0]
-                    elif l["align"] == "right":
-                        tx = x2 - tw - bbox[0]
+                    orig_ref = (l.get("orig_text") or text).strip()
+                    if "\n" not in text and "\n" not in orig_ref:
+                        try:
+                            orig_bb = font.getbbox(orig_ref, anchor="ls")
+                            baseline_y = y1 - orig_bb[1]
+                            if l["align"] == "center":
+                                draw.text(((x1 + x2) / 2, baseline_y), text, fill=l["color"], font=font, anchor="ms")
+                            elif l["align"] == "right":
+                                draw.text((x2, baseline_y), text, fill=l["color"], font=font, anchor="rs")
+                            else:
+                                tx = x1 - orig_bb[0]
+                                draw.text((tx, baseline_y), text, fill=l["color"], font=font, anchor="ls")
+                        except Exception:
+                            bbox = draw.textbbox((0, 0), text, font=font)
+                            ty = y1 - bbox[1]
+                            tx = x1 - bbox[0]
+                            draw.text((tx, ty), text, fill=l["color"], font=font)
                     else:
-                        tx = x1 - bbox[0]
-                    draw.multiline_text((tx, ty), text, fill=l["color"], font=font, align=l["align"])
+                        bbox = draw.multiline_textbbox((0, 0), text, font=font)
+                        orig_bb = draw.multiline_textbbox((0, 0), orig_ref, font=font)
+                        ty = y1 - orig_bb[1]
+                        tw = bbox[2] - bbox[0]
+                        if l["align"] == "center":
+                            tx = x1 + (x2 - x1 - tw) / 2 - bbox[0]
+                        elif l["align"] == "right":
+                            tx = x2 - tw - bbox[0]
+                        else:
+                            tx = x1 - bbox[0]
+                        draw.multiline_text((tx, ty), text, fill=l["color"], font=font, align=l["align"])
             doc["composed_img"] = img
 
         z = doc["zoom"]
